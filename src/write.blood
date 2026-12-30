@@ -1,0 +1,370 @@
+/// The writer: rows go in as decoded columns, and come out as the bytes of a file.
+namespace vortex
+
+/// Rows of a block. Statistics are kept for each block, and a chunk is a number of blocks.
+priv const BLOCK_ROWS: u64 = 8192
+
+/// A chunk ends at the first block where its values take this many bytes.
+priv const CHUNK_BYTES: u64 = 1 << 20
+
+/// Rows taken from the input at a time, which bounds the memory.
+priv const STEP_ROWS: u64 = 16 * BLOCK_ROWS
+
+/// Chunks that wait before they are encoded together. The file does not depend on `threads`.
+priv const QUEUE: u64 = 32
+
+@derive(Copy)
+pub struct Options { level: Level = Level.Default, threads: u64 = 0 }
+
+/// A chunk to encode. Segments are written in the order of the jobs.
+pub struct Pending { t: DType, c: Col }
+
+/// An encoded array. `encs` has the places where the number of an encoding goes, and the encoding.
+pub struct Packed { bytes: Vec<u8> = [], align: u64 = 1, encs: Vec<(u64, Enc)> = [], error: Option<Error> = .None }
+
+/// A chunk of a column: its rows and its segment.
+@derive(Copy)
+pub struct Chunk { rows: u64, seg: u64 }
+
+pub struct Field { t: DType, open: Col, chunks: Vec<Chunk> = [], rows: u64 = 0 }
+
+pub struct Writer {
+    level: Level,
+    threads: u64,
+    schema: DType,
+    fields: Vec<Field> = [],
+    jobs: Vec<Pending> = [],
+    /// Bytes ready to be taken by `take`, and how many were taken before.
+    out: Vec<u8> = [],
+    taken: u64 = 0,
+    /// Segments: where they start, their length, the log2 of their alignment.
+    segs: Vec<(u64, u64, u64)> = [],
+    encs: Vec<Enc> = [],
+    next: u64 = 0,
+    rows: u64 = 0,
+}
+
+pub fn Writer.new(schema: DType, o: Options) -> Writer fails { Error } {
+    if schema.kind != Kind.Struct || schema.nullable { fail unsupported("writing rows that are not a struct, or that can be null") }
+    let w = Writer { level: o.level, threads: o.threads, schema: schema.clone(), out: b"VTXF".to_vec() }
+    for t in schema.kids { w.fields.push(Field { t: t.clone(), open: Col.new(t) }) }
+    w
+}
+
+/// The bytes written since the last call. A caller that takes them after every `write` never
+/// holds the whole file.
+pub fn Writer.take(mut w: Writer) -> Vec<u8> {
+    w.taken += w.out.len()
+    std.mem.replace(mut w.out, [])
+}
+
+/// Adds the rows of `cols`, one array per column of the schema.
+pub fn Writer.write(mut w: Writer, cols: [Arr], env: Env) needs { std.tasks.Tasks } fails { Error } {
+    if cols.len() != w.fields.len() { fail Error.Usage { msg: "${cols.len()} columns, want ${w.fields.len()}" } }
+    if cols.len() == 0 { return }
+    let n = cols[0].len
+    for c in cols { if c.len != n { fail Error.Usage { msg: "columns of ${c.len} and $n rows" } } }
+    let at: u64 = 0
+    while at < n {
+        let step = std.num.min(n - at, STEP_ROWS)
+        for i in 0..cols.len() {
+            let done = at
+            while done < at + step {
+                let room = BLOCK_ROWS - w.fields[i].open.n % BLOCK_ROWS
+                let k = std.num.min(room, at + step - done)
+                w.fields[i].open.add(w.schema.kids[i], cols[i], env, done, k)?
+                done += k
+                if k == room { w.block(i, false) }
+            }
+        }
+        if w.jobs.len() >= QUEUE { w.flush()? }
+        at += step
+    }
+    w.rows += n
+}
+
+/// Ends a block of column `i`, and the chunk when it is large enough or when nothing follows.
+priv fn Writer.block(mut w: Writer, i: u64, last: bool) {
+    let n = w.fields[i].open.n
+    if n == 0 || (!last && w.fields[i].open.size() < CHUNK_BYTES) { return }
+    let c = std.mem.replace(mut w.fields[i].open, Col.new(w.schema.kids[i]))
+    let seg = w.job(w.schema.kids[i].clone(), move c)
+    w.fields[i].chunks.push(Chunk { rows: n, seg })
+}
+
+priv fn Writer.job(mut w: Writer, move t: DType, move c: Col) -> u64 {
+    w.jobs.push(Pending { t: move t, c: move c })
+    w.next += 1
+    w.next - 1
+}
+
+/// Encodes the jobs that wait, and writes their segments.
+priv fn Writer.flush(mut w: Writer) needs { std.tasks.Tasks } fails { Error } {
+    let jobs = std.mem.replace(mut w.jobs, [])
+    let work = Tools {}
+    for j in move jobs {
+        let Pending { t, c } = move j
+        let tree = encode(t, move c, w.level, mut work)?
+        let p = pack_tree(move tree)
+        w.segment(move p)
+    }
+}
+
+/// Writes a segment, and gives their numbers to the encodings it uses.
+priv fn Writer.segment(mut w: Writer, move p: Packed) {
+    let Packed { bytes, align, encs, .. } = move p
+    for e in encs {
+        let k: u64 = 0
+        while k < w.encs.len() && w.encs[k] != e.1 { k += 1 }
+        if k == w.encs.len() { w.encs.push(e.1) }
+        std.bytes.store_u16_le_slice(mut bytes, e.0, k.to_u16())
+    }
+    let at = w.place(bytes, align)
+    w.segs.push((at, bytes.len(), std.u64.trailing_zeros(align)))
+}
+
+/// Writes bytes at the next place aligned to `align`.
+priv fn Writer.place(mut w: Writer, b: [u8], align: u64) -> u64 {
+    while (w.taken + w.out.len()) % align != 0 { w.out.push(0) }
+    w.out.push_bytes(b)
+    w.taken + w.out.len() - b.len()
+}
+
+/// Writes what waits and the footer. The rest of the file is what `take` gives.
+pub fn Writer.finish(mut w: Writer) needs { std.tasks.Tasks } fails { Error } {
+    for i in 0..w.fields.len() { w.block(i, true) }
+    w.flush()?
+    let names = LayoutNames {}
+    let types = {
+        let f = Fb {}
+        let root = put_type(mut f, w.schema)
+        f.finish(root)
+    }
+    let layout = {
+        let f = Fb {}
+        let kids: Vec<u64> = []
+        for x in w.fields { kids.push(x.layout(mut f, mut names)) }
+        let root = names.node(mut f, "vortex.struct", w.rows, [], kids, .None)
+        f.finish(root)
+    }
+    let footer = {
+        let f = Fb {}
+        let specs: Vec<u8> = []
+        for s in w.segs {
+            if s.1 >= 1 << 32 { fail unsupported("a chunk of more than 4 GiB") }
+            specs.push_bytes(narrowed([s.0, s.1 | (s.2 << 32)], 8))
+        }
+        let segs = f.vector(specs, w.segs.len(), 8)
+        let lids = put_names(mut f, names.ids)
+        let ids: Vec<str> = []
+        for e in w.encs { ids.push(e.id()) }
+        let aids = put_names(mut f, ids)
+        f.table()
+        f.field(0, aids)
+        f.field(1, lids)
+        f.field(2, segs)
+        let root = f.close()
+        f.finish(root)
+    }
+    let f = Fb {}
+    let refs = [w.part(mut f, types), w.part(mut f, layout), 0, w.part(mut f, footer)]
+    f.table()
+    for i in 0..4 { f.field(i, refs[i]) }
+    let root = f.close()
+    let ps = f.finish(root)
+    w.out.push_bytes(ps)
+    w.out.push_bytes([1, 0, (ps.len() & 255).to_u8(), (ps.len() >> 8).to_u8()])
+    w.out.push_bytes(b"VTXF")
+}
+
+/// Writes a part of the footer, and says where it is in the postscript.
+priv fn Writer.part(mut w: Writer, mut f: Fb, b: [u8]) -> u64 {
+    let at = w.place(b, 8)
+    f.table()
+    f.num(0, 8, at)
+    f.num(1, 4, b.len())
+    f.num(2, 1, 3)
+    f.close()
+}
+
+priv fn put_names(mut f: Fb, ids: [str]) -> u64 {
+    let refs: Vec<u64> = []
+    for s in ids {
+        let t = f.text(s)
+        f.table()
+        f.field(0, t)
+        refs.push(f.close())
+    }
+    f.refs(refs)
+}
+
+/// The layouts a file uses, in the order of their numbers.
+struct LayoutNames { ids: Vec<str> = [] }
+
+fn LayoutNames.node(mut l: LayoutNames, mut f: Fb, id: str, rows: u64, meta: [u8], kids: [u64], seg: Option<u64>) -> u64 {
+    let k: u64 = 0
+    while k < l.ids.len() && l.ids[k] != id { k += 1 }
+    if k == l.ids.len() { l.ids.push(id.clone()) }
+    let segs: u64 = 0
+    if seg is .Some(s) { segs = f.vector(narrowed([s], 4), 1, 4) }
+    let list = if kids.len() > 0 { f.refs(kids) } else { 0 }
+    let m = if meta.len() > 0 { f.vector(meta, meta.len(), 1) } else { 0 }
+    f.table()
+    f.num(1, 8, rows)
+    f.field(2, m)
+    f.field(3, list)
+    f.field(4, segs)
+    f.num(0, 2, k)
+    f.close()
+}
+
+pub fn Field.layout(x: Field, mut f: Fb, mut names: LayoutNames) -> u64 {
+    let kids: Vec<u64> = []
+    let rows: u64 = 0
+    for c in x.chunks {
+        kids.push(names.node(mut f, "vortex.flat", c.rows, [], [], .Some(c.seg)))
+        rows += c.rows
+    }
+    if kids.len() == 1 { kids[0] } else { names.node(mut f, "vortex.chunked", rows, [], kids, .None) }
+}
+
+priv fn put_type(mut f: Fb, t: DType) -> u64 {
+    let null: u64 = if t.nullable { 1 } else { 0 }
+    let kids: Vec<u64> = []
+    if t.kind == Kind.Map { for k in t.kids[0].kids { kids.push(put_type(mut f, k)) } } else { for k in t.kids { kids.push(put_type(mut f, k)) } }
+    let kind: u64 = match t.kind {
+        .Null => 1, .Bool => 2, .Prim => 3, .Decimal => 4, .Utf8 => 5, .Binary => 6, .Struct => 7,
+        .List => 8, .Extension => 9, .FixedSizeList => 10, .Variant => 11, .Map => 13,
+    }
+    let a: u64 = 0
+    let b: u64 = 0
+    if t.kind == Kind.Struct {
+        let names: Vec<u64> = []
+        for s in t.names { names.push(f.text(s)) }
+        a = f.refs(names)
+        b = f.refs(kids)
+    }
+    if t.kind == Kind.Extension {
+        a = f.text(t.id)
+        b = f.vector(t.meta, t.meta.len(), 1)
+    }
+    f.table()
+    match t.kind {
+        .Null => {},
+        .Bool | .Utf8 | .Binary | .Variant => f.num(0, 1, null),
+        .Prim => {
+            f.num(0, 1, ptype_num(t.ptype))
+            f.num(1, 1, null)
+        },
+        .Decimal => {
+            f.num(0, 1, t.precision)
+            f.num(1, 1, t.scale.to_u64() & 255)
+            f.num(2, 1, null)
+        },
+        .Struct => {
+            f.field(0, a)
+            f.field(1, b)
+            f.num(2, 1, null)
+        },
+        .List => {
+            f.field(0, kids[0])
+            f.num(1, 1, null)
+        },
+        .Extension => {
+            f.field(0, a)
+            f.field(1, kids[0])
+            f.field(2, b)
+        },
+        .FixedSizeList => {
+            f.field(0, kids[0])
+            f.num(1, 4, t.size)
+            f.num(2, 1, null)
+        },
+        .Map => {
+            f.field(0, kids[0])
+            f.field(1, kids[1])
+            f.num(3, 1, null)
+        },
+    }
+    let body = f.close()
+    f.table()
+    f.field(1, body)
+    f.num(0, 1, kind)
+    f.close()
+}
+
+/// The segment of an array: its buffers, then the message that describes them.
+priv fn pack_tree(move t: Tree) -> Packed {
+    let p = Packed { align: 8 }
+    let specs: Vec<u8> = []
+    let last: u64 = 0
+    let size: u64 = 0
+    p.bytes = Vec.with_capacity(t.cost() + 1024)
+    put_buffers(t, mut p, mut last, mut specs)
+    while p.bytes.len() % 8 != 0 { p.bytes.push(0) }
+    let f = Fb {}
+    let list = f.vector(specs, specs.len() / 8, 4)
+    let from: u64 = 0
+    let places: Vec<(u64, Enc)> = []
+    let root = put_node(mut f, t, mut from, mut places)
+    f.table()
+    f.field(0, root)
+    f.field(1, list)
+    let top = f.close()
+    let msg = f.finish(top)
+    p.bytes.push_bytes(msg)
+    let end = p.bytes.len()
+    for x in places { p.encs.push((end - x.0, x.1)) }
+    p.bytes.push_bytes(narrowed([msg.len()], 4))
+    p
+}
+
+/// Writes the buffers of a node, then the ones of its children. `last` is the end of the one before.
+priv fn put_buffers(t: Tree, mut p: Packed, mut last: u64, mut specs: Vec<u8>) {
+    for b in t.bufs {
+        while p.bytes.len() % b.align != 0 { p.bytes.push(0) }
+        if b.align > p.align { p.align = b.align }
+        let pad = p.bytes.len() - last
+        specs.push_bytes(narrowed([pad | (std.u64.trailing_zeros(b.align) << 16) | (b.data.len() << 32)], 8))
+        p.bytes.push_bytes(b.data)
+        last = p.bytes.len()
+    }
+    for k in t.kids { put_buffers(k, mut p, mut last, mut specs) }
+}
+
+priv fn put_node(mut f: Fb, t: Tree, mut from: u64, mut places: Vec<(u64, Enc)>) -> u64 {
+    let mine: Vec<u64> = []
+    for _b in t.bufs {
+        mine.push(from)
+        from += 1
+    }
+    let kids: Vec<u64> = []
+    for k in t.kids { kids.push(put_node(mut f, k, mut from, mut places)) }
+    let bufs = if mine.len() > 0 { f.vector(narrowed(mine, 2), mine.len(), 2) } else { 0 }
+    let list = if kids.len() > 0 { f.refs(kids) } else { 0 }
+    let meta = if t.meta.len() > 0 { f.vector(t.meta, t.meta.len(), 1) } else { 0 }
+    f.table()
+    f.field(1, meta)
+    f.field(2, list)
+    f.field(3, bufs)
+    f.add(2, 0)
+    f.slot(0)
+    places.push((f.used(), t.enc))
+    f.close()
+}
+
+/// Writes the rows of a file again, with other options.
+pub fn rewrite(f: File, o: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let w = Writer.new(f.schema, o)?
+    let pool = Pool {}
+    let at: u64 = 0
+    let root = f.root()?
+    while at < f.rows {
+        let n = std.num.min(f.rows - at, STEP_ROWS)
+        let Arr { kids, .. } = f.read([], root, f.schema, at, n, mut pool)?
+        w.write(kids, Env { file: f.bytes, dicts: [] })?
+        at += n
+    }
+    w.finish()?
+    w.take()
+}

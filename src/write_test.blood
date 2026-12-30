@@ -1,0 +1,39 @@
+/// Writes the rows of every fixture again, and reads them back.
+namespace vortex
+
+priv fn round_trip(path: str, level: Level) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?
+    try {
+        let f = File.open(b)?
+        if f.schema.nullable { return "" }
+        let out = rewrite(f, Options { level })?
+        let g = File.open(out)?
+        let want = f.hashes()?
+        let got = g.hashes()?
+        if got.len() != want.len() { return "${got.len()} columns, want ${want.len()}" }
+        for i in 0..got.len() {
+            if got[i].name != want[i].name { return "${got[i].name}: want ${want[i].name}" }
+            if got[i].nulls != want[i].nulls { return "${got[i].name}: ${got[i].nulls} nulls, want ${want[i].nulls}" }
+            if got[i].sha256 != want[i].sha256 { return "${got[i].name}: the values differ" }
+        }
+        ""
+    } catch {
+        e => e.text(),
+    }
+}
+
+test "every fixture is the same once written without compression" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let paths: Vec<str> = []
+        fixtures("testdata/fixtures", mut paths)?
+        let failed: u64 = 0
+        for p in paths {
+            let e = round_trip(p, Level.None)?
+            if e != "" {
+                dbg("$p: $e")
+                failed += 1
+            }
+        }
+        assert failed == 0
+    }
+}

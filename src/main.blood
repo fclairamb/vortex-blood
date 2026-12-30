@@ -1,4 +1,4 @@
-/// The command line: `schema FILE`, `hash FILE`, and `bench`, which runs the read cases of
+/// The command line: `schema FILE`, `hash FILE`, `write FROM TO`, and `bench`, which runs the read cases of
 /// `cases.json` and prints the same lines as the Rust harness of vortex-go.
 namespace vortex
 
@@ -29,8 +29,17 @@ priv fn command(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
             try { for h in f.hashes()? { say("${h.name} ${h.nulls} ${h.sha256}") } }
         }?
     }
+    if args.len() >= 3 && args[0] == "write" {
+        let o = Options { level: level_of(option(args, "--level", "default"))?, threads: number(option(args, "--threads", "0"))? }
+        return with_file(args[1]) { f =>
+            try {
+                let b = rewrite(f, o)?
+                let _ = try { std.sys.Fs.write(args[2], b)? } catch { e => { fail Error.Io { msg: "${args[2]}: $e" } } }
+            }
+        }?
+    }
     if args.len() >= 1 && args[0] == "bench" { return bench(args[1..args.len()])? }
-    fail Error.Usage { msg: "usage: vortex schema FILE | hash FILE | bench [--cases FILE] [--root DIR] [--runs N] [--threads N,N]" }
+    fail Error.Usage { msg: "usage: vortex schema FILE | hash FILE | write FROM TO [--level none|default|compact] [--threads N] | bench [--cases FILE] [--root DIR] [--runs N] [--threads N,N]" }
 }
 
 /// Prints a line. There is nothing to do when nobody reads it.
@@ -44,6 +53,15 @@ priv fn option(args: [str], name: str, fallback: str) -> str {
 
 priv fn number(s: str) -> u64 fails { Error } {
     try { std.num.parse_u64(s)? } catch { _ => { fail Error.Usage { msg: "not a number: $s" } } }
+}
+
+priv fn level_of(s: str) -> Level fails { Error } {
+    match s {
+        "none" => .None,
+        "default" => .Default,
+        "compact" => .Compact,
+        _ => fail Error.Usage { msg: "not a level: $s" },
+    }
 }
 
 priv struct Case { name: str, path: str, op: str, q: Query, from: f64, to: f64 }
