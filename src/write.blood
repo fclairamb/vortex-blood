@@ -306,7 +306,6 @@ priv fn pack_tree(move t: Tree) -> Packed {
     let p = Packed { align: 8 }
     let specs: Vec<u8> = []
     let last: u64 = 0
-    let size: u64 = 0
     p.bytes = Vec.with_capacity(t.cost() + 1024)
     put_buffers(t, mut p, mut last, mut specs)
     while p.bytes.len() % 8 != 0 { p.bytes.push(0) }

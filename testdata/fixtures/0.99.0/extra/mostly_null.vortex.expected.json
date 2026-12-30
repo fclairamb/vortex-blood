@@ -1,0 +1,214 @@
+{
+  "columns": {
+    "amount": {
+      "first": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "None"
+      ],
+      "last": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "None"
+      ],
+      "nulls": 4757,
+      "sha256": "aa8ce9c22504e2037903d26f21103a88ded8322c0822ef7ae5e614c1ce13532e"
+    },
+    "at": {
+      "first": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "None"
+      ],
+      "last": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "1772949325000000"
+      ],
+      "nulls": 4748,
+      "sha256": "aa2fa886746d0d9d8a904207981780c2280122a3fc9252932ad8d256d1659106"
+    },
+    "delta": {
+      "first": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "None"
+      ],
+      "last": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "None"
+      ],
+      "nulls": 4714,
+      "sha256": "d115da008edc0fbeb6b30ef9a31cf313a818a97ba034d0b22b751bbf03768fe3"
+    },
+    "name": {
+      "first": [
+        "None",
+        "None",
+        "bb",
+        "None",
+        "None"
+      ],
+      "last": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "None"
+      ],
+      "nulls": 4739,
+      "sha256": "2ca6bbeb1188b4e1a07ee719d264216b8605a586368e42df05b9cfdb1ba9454f"
+    },
+    "price": {
+      "first": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "None"
+      ],
+      "last": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "None"
+      ],
+      "nulls": 4742,
+      "sha256": "145f320661a842351d474928734eef494d94f1b3bf005f1f132035d8e1148db7"
+    },
+    "ratio": {
+      "first": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "None"
+      ],
+      "last": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "None"
+      ],
+      "nulls": 4725,
+      "sha256": "ee07260f9d047d953cd554331565e7112498afe335422ae024a179af2f4f0ba3"
+    },
+    "real": {
+      "first": [
+        "None",
+        "None",
+        "None",
+        "0.5137697220295382",
+        "None"
+      ],
+      "last": [
+        "None",
+        "None",
+        "None",
+        "None",
+        "None"
+      ],
+      "nulls": 4757,
+      "sha256": "3b65b60f66ca01b968887105a1bcc3cf216f2d9a1fef93623a0288ee39d4520e"
+    }
+  },
+  "encodings": [
+    "fastlanes.bitpacked.v2",
+    "vortex.alp",
+    "vortex.constant",
+    "vortex.decimal_byte_parts.v2",
+    "vortex.dict",
+    "vortex.ext",
+    "vortex.fsst",
+    "vortex.primitive",
+    "vortex.sequence",
+    "vortex.sparse",
+    "vortex.struct",
+    "vortex.widen",
+    "vortex.zigzag"
+  ],
+  "rows": 5000,
+  "schema": {
+    "fields": [
+      {
+        "dtype": {
+          "kind": "primitive",
+          "nullable": true,
+          "ptype": "f64"
+        },
+        "name": "price"
+      },
+      {
+        "dtype": {
+          "kind": "primitive",
+          "nullable": true,
+          "ptype": "f32"
+        },
+        "name": "ratio"
+      },
+      {
+        "dtype": {
+          "kind": "primitive",
+          "nullable": true,
+          "ptype": "f64"
+        },
+        "name": "real"
+      },
+      {
+        "dtype": {
+          "kind": "decimal",
+          "nullable": true,
+          "precision": 12,
+          "scale": 3
+        },
+        "name": "amount"
+      },
+      {
+        "dtype": {
+          "kind": "primitive",
+          "nullable": true,
+          "ptype": "i64"
+        },
+        "name": "delta"
+      },
+      {
+        "dtype": {
+          "ext_id": "vortex.timestamp",
+          "ext_metadata": "\u00b5s",
+          "kind": "extension",
+          "nullable": false,
+          "storage": {
+            "kind": "primitive",
+            "nullable": true,
+            "ptype": "i64"
+          }
+        },
+        "name": "at"
+      },
+      {
+        "dtype": {
+          "kind": "utf8",
+          "nullable": true
+        },
+        "name": "name"
+      }
+    ],
+    "kind": "struct",
+    "nullable": false
+  }
+}

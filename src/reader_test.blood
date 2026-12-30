@@ -31,7 +31,7 @@ test "every fixture has the values the Rust reference read" {
     provide { std.sys.Host } {
         let paths: Vec<str> = []
         fixtures("testdata/fixtures", mut paths)?
-        assert paths.len() == 49
+        assert paths.len() == 50
         let failed: u64 = 0
         for p in paths {
             let e = compare(p)?
