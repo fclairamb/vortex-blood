@@ -78,8 +78,8 @@ jobs:
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Benchmark
-        env:
-          VORTEX_BENCH_ROWS: '10000000'
+        # bash with pipefail: without it, tee hides a failure.
+        shell: bash
         run: |
           bench/run.sh build/vortex-go 1 | tee "$RUNNER_TEMP/table.md"
           cat "$RUNNER_TEMP/table.md" >> "$GITHUB_STEP_SUMMARY"
@@ -88,6 +88,7 @@ jobs:
         with:
           name: bench.json
           path: build/bench/bench.json
+          if-no-files-found: error
 
       # One line per run, next to the latest bench.json, on an orphan branch: main needs a pull
       # request for every commit, a results commit per merge would be noise.
