@@ -1,4 +1,4 @@
-/// A reader for the Vortex columnar file format.
+/// A reader and a writer for the Vortex columnar file format.
 Package {
     name: "vortex"
     version: "0.1.0"
