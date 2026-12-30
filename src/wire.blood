@@ -1,0 +1,182 @@
+/// What the writer builds its metadata with: flatbuffers and protobuf.
+namespace vortex
+
+/// Builds a flatbuffer from its end to its start. Places are counted from the end, so they stay
+/// right when the buffer grows.
+pub struct Fb { b: Vec<u8> = Vec.zeroed_u8(256), head: u64 = 256, align: u64 = 1, slots: Vec<u64> = [], start: u64 = 0, vtables: Vec<u64> = [] }
+
+pub fn Fb.used(f: Fb) -> u64 { f.b.len() - f.head }
+
+/// Makes room so that, after `extra` more bytes, the next write is aligned to `size`.
+@overflow(wrap)
+pub fn Fb.prep(mut f: Fb, size: u64, extra: u64) {
+    if size > f.align { f.align = size }
+    let pad = (0 - (f.used() + extra)) & (size - 1)
+    while f.head < pad + size + extra {
+        let old = f.b.len()
+        let big = Vec.zeroed_u8(old * 2)
+        big.copy_from_slice(old, f.b, 0, old)
+        f.b = move big
+        f.head += old
+    }
+    f.head -= pad
+    for i in 0..pad { f.b[f.head + i] = 0 }
+}
+
+/// Writes the low `size` bytes of `v`. The caller has made room.
+pub fn Fb.place(mut f: Fb, size: u64, v: u64) {
+    f.head -= size
+    let at = f.head
+    store_word(mut f.b, at, size * 8, v)
+}
+
+pub fn Fb.add(mut f: Fb, size: u64, v: u64) {
+    f.prep(size, 0)
+    f.place(size, v)
+}
+
+/// Adds a reference to what is at `to`.
+pub fn Fb.refer(mut f: Fb, to: u64) {
+    f.prep(4, 0)
+    f.place(4, f.used() + 4 - to)
+}
+
+pub fn Fb.raw(mut f: Fb, v: [u8]) {
+    f.head -= v.len()
+    let at = f.head
+    f.b.copy_from_slice(at, v, 0, v.len())
+}
+
+pub fn Fb.text(mut f: Fb, s: str) -> u64 {
+    let v: [u8] = s
+    f.prep(4, v.len() + 1)
+    f.place(1, 0)
+    f.raw(v)
+    f.place(4, v.len())
+    f.used()
+}
+
+/// A vector of `n` elements, given as bytes, with elements aligned to `align`.
+pub fn Fb.vector(mut f: Fb, v: [u8], n: u64, align: u64) -> u64 {
+    f.prep(4, v.len())
+    f.prep(align, v.len())
+    f.raw(v)
+    f.place(4, n)
+    f.used()
+}
+
+pub fn Fb.refs(mut f: Fb, to: [u64]) -> u64 {
+    f.prep(4, 4 * to.len())
+    let i = to.len()
+    while i > 0 {
+        i -= 1
+        f.refer(to[i])
+    }
+    f.place(4, to.len())
+    f.used()
+}
+
+pub fn Fb.table(mut f: Fb) {
+    f.slots.clear()
+    f.start = f.used()
+}
+
+/// Says that field `i` of the open table is what was just written.
+pub fn Fb.slot(mut f: Fb, i: u64) {
+    while f.slots.len() <= i { f.slots.push(0) }
+    f.slots[i] = f.used()
+}
+
+/// Field `i`, a number of `size` bytes. A zero is left out: it is the default.
+pub fn Fb.num(mut f: Fb, i: u64, size: u64, v: u64) {
+    if v == 0 { return }
+    f.add(size, v)
+    f.slot(i)
+}
+
+/// Field `i`, a reference. 0 is no field.
+pub fn Fb.field(mut f: Fb, i: u64, to: u64) {
+    if to == 0 { return }
+    f.refer(to)
+    f.slot(i)
+}
+
+/// Closes the table. A list of fields that was already written is used again.
+@overflow(wrap)
+pub fn Fb.close(mut f: Fb) -> u64 {
+    f.add(4, 0)
+    let me = f.used()
+    let n = f.slots.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let s = f.slots[i]
+        f.add(2, if s == 0 { 0 } else { me - s })
+    }
+    f.add(2, me - f.start)
+    f.add(2, 4 + 2 * n)
+    let size = 4 + 2 * n
+    let end = f.b.len()
+    let vt = f.used()
+    for old in f.vtables {
+        if std.bytes.load_u16_le(f.b, end - old).to_u64() == size && f.b[end - old..end - old + size] == f.b[f.head..f.head + size] {
+            vt = old
+            break
+        }
+    }
+    if vt == f.used() { f.vtables.push(vt) } else { f.head = end - me }
+    std.bytes.store_u32_le_slice(mut f.b, end - me, (vt - me).to_u32())
+    me
+}
+
+/// Ends the buffer with `root` as its first table.
+pub fn Fb.finish(mut f: Fb, root: u64) -> Vec<u8> {
+    let align = f.align
+    f.prep(align, 4)
+    f.refer(root)
+    f.b[f.head..f.b.len()].to_vec()
+}
+
+@overflow(wrap)
+priv fn put_varint(mut to: Vec<u8>, v: u64) {
+    let left = v
+    while left >= 128 {
+        to.push((left & 127).to_u8() | 128)
+        left = left >> 7
+    }
+    to.push(left.to_u8())
+}
+
+/// Field `num`, a number. A zero is written too.
+priv fn put_field(mut to: Vec<u8>, num: u64, v: u64) {
+    put_varint(mut to, num << 3)
+    put_varint(mut to, v)
+}
+
+/// Field `num`, a number, left out when it is 0.
+priv fn put_num(mut to: Vec<u8>, num: u64, v: u64) { if v != 0 { put_field(mut to, num, v) } }
+
+priv fn put_bytes(mut to: Vec<u8>, num: u64, v: [u8]) {
+    put_varint(mut to, (num << 3) | 2)
+    put_varint(mut to, v.len())
+    to.push_bytes(v)
+}
+
+/// The number `bits` of type `p`, as a value stored in a file. Integers are extended to 64 bits.
+@overflow(wrap)
+priv fn scalar_of(p: PType, bits: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match p {
+        .F16 => put_field(mut out, 10, bits),
+        .F32 | .F64 => {
+            out.push(if p == PType.F32 { 0x2d } else { 0x31 })
+            for i in 0..p.width() { out.push((bits >> (8 * i)).to_u8()) }
+        },
+        _ => {
+            if p.signed() { put_field(mut out, 3, (bits << 1) ^ (bits.to_i64() >> 63).to_u64()) } else { put_field(mut out, 4, bits) }
+        },
+    }
+    out
+}
+
+priv fn scalar_null() -> Vec<u8> { [8, 0] }

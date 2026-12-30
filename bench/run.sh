@@ -25,7 +25,7 @@ for round in $(seq "$rounds"); do
         BLOOD_THREADS=$threads build/vortex bench --cases bench/cases.json --root "$go_repo" --runs 5 --threads "$threads" >> $out/blood.txt
         build/rust/release/bench-rust --cases bench/cases.json --root "$go_repo" --runs 5 --threads "$threads" >> $out/rust.txt
         # One -cpu for each command: with a list, go test runs some of them on every core.
-        (cd "$go_repo" && "$bin" -test.run '^$' -test.bench 'BenchmarkCases/(gen16|tpch_lineitem|clickbench_hits)/(open|scan)' -test.benchtime 0.2s -test.cpu "$threads" >> "$log")
+        (cd "$go_repo" && "$bin" -test.run '^$' -test.bench 'BenchmarkCases/(gen16|tpch_lineitem|clickbench_hits)/(open|scan|write)' -test.benchtime 0.2s -test.cpu "$threads" >> "$log")
         echo "threads $threads" >> "$log"
     done
 done

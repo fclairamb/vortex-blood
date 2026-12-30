@@ -1,4 +1,4 @@
-/// The command line: `schema FILE`, `hash FILE`, and `bench`, which runs the read cases of
+/// The command line: `schema FILE`, `hash FILE`, `write FROM TO`, and `bench`, which runs the cases of
 /// `cases.json` and prints the same lines as the Rust harness of vortex-go.
 namespace vortex
 
@@ -29,8 +29,17 @@ priv fn command(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
             try { for h in f.hashes()? { say("${h.name} ${h.nulls} ${h.sha256}") } }
         }?
     }
+    if args.len() >= 3 && args[0] == "write" {
+        let o = Options { level: level_of(option(args, "--level", "default"))?, threads: number(option(args, "--threads", "0"))? }
+        return with_file(args[1]) { f =>
+            try {
+                let b = rewrite(f, o)?
+                let _ = try { std.sys.Fs.write(args[2], b)? } catch { e => { fail Error.Io { msg: "${args[2]}: $e" } } }
+            }
+        }?
+    }
     if args.len() >= 1 && args[0] == "bench" { return bench(args[1..args.len()])? }
-    fail Error.Usage { msg: "usage: vortex schema FILE | hash FILE | bench [--cases FILE] [--root DIR] [--runs N] [--threads N,N]" }
+    fail Error.Usage { msg: "usage: vortex schema FILE | hash FILE | write FROM TO [--level none|default|compact] [--threads N] | bench [--cases FILE] [--root DIR] [--runs N] [--threads N,N]" }
 }
 
 /// Prints a line. There is nothing to do when nobody reads it.
@@ -44,6 +53,15 @@ priv fn option(args: [str], name: str, fallback: str) -> str {
 
 priv fn number(s: str) -> u64 fails { Error } {
     try { std.num.parse_u64(s)? } catch { _ => { fail Error.Usage { msg: "not a number: $s" } } }
+}
+
+priv fn level_of(s: str) -> Level fails { Error } {
+    match s {
+        "none" => .None,
+        "default" => .Default,
+        "compact" => .Compact,
+        _ => fail Error.Usage { msg: "not a level: $s" },
+    }
 }
 
 priv struct Case { name: str, path: str, op: str, q: Query, from: f64, to: f64 }
@@ -60,7 +78,7 @@ priv fn bench(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } 
     }
 }
 
-/// The read cases of the file the three harnesses share.
+/// The cases of the file the three harnesses share.
 priv fn cases(file: str, root: str, threads: u64) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let raw = std.sys.Fs.read(file)?
     let version = std.sys.Fs.read_text("$root/.vortex-version")?.trim()
@@ -69,7 +87,6 @@ priv fn cases(file: str, root: str, threads: u64) -> Vec<Case> needs { std.sys.F
     let list = spec.field("cases")?
     while list.next_elem()? is .Some(c) {
         let op = c.field("op")?.as_str()?
-        if op.starts_with("write") { continue }
         let data = spec.field("data")?.field(c.field("data")?.as_str()?)?
         let path = data.field("file")?.as_str()?.replace("{version}", version).replace("{rows}", "10000000")
         let q = Query { threads }
@@ -115,6 +132,7 @@ priv fn run_case(c: Case, runs: u64) needs { std.sys.Fs, std.sys.Stdio, std.task
                 q.start = (f.rows.to_f64() * c.from).to_u64()
                 q.end = (f.rows.to_f64() * c.to).to_u64()
             }
+            if c.op.starts_with("write_") { return bench_write(c, f, runs) }
             for run in 0..runs + 1 {
                 let sum = Totals {}
                 let start = std.perf.now_ns()
@@ -125,13 +143,41 @@ priv fn run_case(c: Case, runs: u64) needs { std.sys.Fs, std.sys.Stdio, std.task
     }?
 }
 
+/// Writes the first rows of a file to memory. They are read once, before the clock starts.
+priv fn bench_write(c: Case, f: File, runs: u64) -> Result<(), Error> needs { std.sys.Stdio, std.tasks.Tasks } { try time_write(c, f, runs) }
+
+priv fn time_write(c: Case, f: File, runs: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let level = level_of(c.op[6..c.op.len()])?
+    let rows = std.num.min(f.rows, WRITE_ROWS)
+    let steps: Vec<Arr> = []
+    let pool = Pool {}
+    let root = f.root()?
+    let at: u64 = 0
+    while at < rows {
+        let n = std.num.min(rows - at, STEP_ROWS)
+        steps.push(f.read([], root, f.schema, at, n, mut pool)?)
+        at += n
+    }
+    for run in 0..runs + 1 {
+        let start = std.perf.now_ns()
+        let w = Writer.new(f.schema, Options { level, threads: c.q.threads })?
+        for a in steps { w.write(a.kids, Env { file: f.bytes, dicts: [] })? }
+        w.finish()?
+        let size = w.take().len()
+        report(c, run, start, Totals { rows, bytes: size })
+    }
+}
+
+/// The rows a write case writes, like in the two other harnesses.
+priv const WRITE_ROWS: u64 = 1 << 20
+
 priv fn report(c: Case, run: u64, start: u64, sum: Totals) needs { std.sys.Stdio } {
     let ns = std.perf.now_ns() - start
     // The first run is the warm-up.
     if run == 0 { return }
     let s = ns.to_f64() / 1e9
     say(
-        "{\"case\":\"${c.name}\",\"threads\":${c.q.threads},\"ns_per_op\":$ns,\"rows_per_s\":${sum.rows.to_f64() / s},\"mb_per_s\":${sum.bytes.to_f64() / s / 1e6}}",
+        "{\"case\":\"${c.name}\",\"threads\":${c.q.threads},\"ns_per_op\":$ns,\"rows_per_s\":${sum.rows.to_f64() / s},\"mb_per_s\":${sum.bytes.to_f64() / s / 1e6},\"bytes\":${sum.bytes}}",
     )
 }
 

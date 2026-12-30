@@ -1,0 +1,128 @@
+/// Writes the rows of every fixture again, and reads them back.
+namespace vortex
+
+priv fn round_trip(path: str, level: Level) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?
+    try {
+        let f = File.open(b)?
+        if f.schema.nullable { return "" }
+        let out = rewrite(f, Options { level })?
+        let g = File.open(out)?
+        let want = f.hashes()?
+        let got = g.hashes()?
+        if got.len() != want.len() { return "${got.len()} columns, want ${want.len()}" }
+        for i in 0..got.len() {
+            if got[i].name != want[i].name { return "${got[i].name}: want ${want[i].name}" }
+            if got[i].nulls != want[i].nulls { return "${got[i].name}: ${got[i].nulls} nulls, want ${want[i].nulls}" }
+            if got[i].sha256 != want[i].sha256 { return "${got[i].name}: the values differ" }
+        }
+        ""
+    } catch {
+        e => e.text(),
+    }
+}
+
+/// Writes every fixture again, and gives how many do not come back the same.
+priv fn failures(level: Level) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    fixtures("testdata/fixtures", mut paths)?
+    let failed: u64 = 0
+    for p in paths {
+        let e = round_trip(p, level)?
+        if e != "" {
+            dbg("$p: $e")
+            failed += 1
+        }
+    }
+    failed
+}
+
+test "every fixture is the same once written without compression" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert failures(Level.None)? == 0 }
+}
+
+test "every fixture is the same once compressed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert failures(Level.Default)? == 0 }
+}
+
+test "every fixture is the same once made compact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert failures(Level.Compact)? == 0 }
+}
+
+/// Counts the rows of a scan.
+struct Rowcount { n: u64 = 0 }
+
+impl Sink for Rowcount { fn batch(mut s: Rowcount, b: Batch) { s.n += b.rows } }
+
+/// A file of 100,000 rows. Its first block has 10 distinct values, and the next rows have so many
+/// that a dictionary fills up and another one starts. Text `i` starts with 70 copies of the last
+/// character there is, so that its block has no upper bound. Every 100th float is a NaN.
+priv fn edge_file(level: Level) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let types: Vec<DType> = [prim_type(PType.I64), DType { kind: Kind.Utf8, nullable: true }, prim_type(PType.F64)]
+    let w = Writer.new(DType { kind: Kind.Struct, names: ["id", "text", "score"], kids: move types }, Options { level })?
+    let top: Vec<u8> = []
+    for _i in 0..70 { top.push_bytes([0xf4, 0x8f, 0xbf, 0xbf]) }
+    for i in 0..100_000 {
+        let v = edge_value(i)
+        let id = narrowed([v], 8)
+        w.fields[0].open.data.push_bytes(id)
+        let at = w.fields[1].open.data.len()
+        if i % 7 == 3 {
+            w.fields[1].open.nulls.push(1)
+        } else {
+            w.fields[1].open.nulls.push(0)
+            if i >= 90_000 { w.fields[1].open.data.push_bytes(top) }
+            w.fields[1].open.data.push_bytes(std.bytes.of_str("text $v"))
+        }
+        w.fields[1].open.spans.push(span(at, w.fields[1].open.data.len() - at))
+        let x = if i % 100 == 0 { 0x7ff8_0000_0000_0000 } else { (v.to_f64() / 4.0).to_bits() }
+        w.fields[2].open.data.push_bytes(narrowed([x], 8))
+        for k in 0..3 {
+            w.fields[k].open.n += 1
+            w.fields[k].rows += 1
+            if w.fields[k].open.n % BLOCK_ROWS == 0 { w.fields[k].block()? }
+        }
+    }
+    w.rows = 100_000
+    w.finish()?
+    w.take()
+}
+
+priv fn edge_value(i: u64) -> u64 { if i < 8192 { i % 10 } else { i } }
+
+priv fn count_where(f: File, column: str, op: Op, move value: Value) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let c = Rowcount {}
+    f.scan(Query { filters: [Filter { column: column.clone(), op, value: move value }] }, mut c)?
+    c.n
+}
+
+priv fn check_edges(level: Level) needs { std.tasks.Tasks } fails { Error } {
+    let b = edge_file(level)?
+    let f = File.open(b)?
+    let pool = Pool {}
+    let env = Env { file: f.bytes, dicts: [] }
+    let a = f.read([], f.root()?, f.schema, 0, f.rows, mut pool)?
+    assert a.len == 100_000
+    for i in 0..a.len {
+        let v = edge_value(i)
+        assert std.bytes.load_u64_le(a.kids[0].data.of(env), i * 8) == v
+        assert a.kids[1].is_null(env, i) == (i % 7 == 3)
+        if i % 7 != 3 {
+            let t = a.kids[1].text(env, i)
+            let want = std.bytes.of_str("text $v")
+            assert t.len() == want.len() + if i >= 90_000 { 280 } else { 0 }
+            assert t[t.len() - want.len()..t.len()] == want.view_of()
+        }
+    }
+    // The filters see the bounds of the blocks.
+    assert count_where(f, "id", Op.Lt, Value.Int { v: 5 })? == 4097
+    assert count_where(f, "id", Op.Ge, Value.Int { v: 99_990 })? == 10
+    assert count_where(f, "text", Op.Eq, Value.Text { v: "text 50000" })? == 1
+    // The texts that start with the last character: 10,000 rows less the nulls.
+    assert count_where(f, "text", Op.Gt, Value.Text { v: "u" })? == 8571
+    assert count_where(f, "score", Op.Ge, Value.Float { v: 24_999.0 })? == 4
+}
+
+test "dictionaries that are full, bounds that are cut and NaNs" {
+    provide { std.tasks.PoolTasks } { for level in [Level.None, Level.Default, Level.Compact] { check_edges(level)? } }
+}

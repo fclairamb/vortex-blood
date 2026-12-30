@@ -1,0 +1,456 @@
+/// Arrays on their way to a file: the columns the writer keeps, and the encoded trees it makes.
+namespace vortex
+
+/// Values that wait to be written. A null has a byte of 1 in `nulls`, which is empty when there
+/// is none, and its value is zero.
+///
+/// - `Bool`: a byte per value in `data`
+/// - `Prim`, `Decimal`: `w` bytes per value in `data`
+/// - `Utf8`, `Binary`: bytes in `data`, a span per value in `spans`
+/// - `List`, `Map`: elements in `kids[0]`, a span per value in `spans`
+/// - `FixedSizeList`: `kids[0]`; `Struct`: a kid per field; `Extension`: its storage in `kids[0]`
+pub struct Col { n: u64 = 0, w: u64 = 0, data: Vec<u8> = [], spans: Vec<u64> = [], nulls: Vec<u8> = [], kids: Vec<Col> = [] }
+
+pub fn Col.new(t: DType) -> Col {
+    let c = Col {}
+    if t.kind == Kind.Prim { c.w = t.ptype.width() }
+    if t.kind == Kind.Decimal { c.w = decimal_width(t.precision) }
+    for k in t.kids { c.kids.push(Col.new(k)) }
+    c
+}
+
+/// The bytes of a decimal of `p` digits.
+priv fn decimal_width(p: u64) -> u64 { if p <= 2 { 1 } else if p <= 4 { 2 } else if p <= 9 { 4 } else if p <= 18 { 8 } else if p <= 38 { 16 } else { 32 } }
+
+/// The bytes the values take, about.
+pub fn Col.size(c: Col) -> u64 {
+    let n = c.data.len() + 16 * c.spans.len()
+    for k in c.kids { n += k.size() }
+    n
+}
+
+pub fn Col.is_null(c: Col, i: u64) -> bool { c.nulls.len() > 0 && c.nulls[i] != 0 }
+
+pub fn Col.null_count(c: Col) -> u64 { count_ones(c.nulls) }
+
+@overflow(wrap)
+priv fn count_ones(b: [u8]) -> u64 {
+    let k: u64 = 0
+    for x in b { k += x.to_u64() }
+    k
+}
+
+/// Adds rows `lo..lo + n` of `a`, which has the type `t`.
+pub fn Col.add(mut c: Col, t: DType, a: Arr, env: Env, lo: u64, n: u64) fails { Error } {
+    if t.kind == Kind.Extension {
+        c.kids[0].add(t.kids[0], a, env, lo, n)?
+        c.n += n
+        return
+    }
+    let want = if t.kind == Kind.Map { Kind.List } else { t.kind }
+    if a.kind != want { fail Error.Usage { msg: "a ${a.kind} array for a ${t.kind} column" } }
+    if n == 0 { return }
+    let old = c.n
+    c.n += n
+    if a.nulls && t.nullable && t.kind != Kind.Null {
+        let b = a.valid.of(env)
+        let some = false
+        for i in 0..n { some = some || !bit(b, a.voff + lo + i) }
+        if some && c.nulls.len() == 0 { c.nulls = Vec.filled(old, 0) }
+        if some { for i in 0..n { c.nulls.push(if bit(b, a.voff + lo + i) { 0 } else { 1 }) } }
+    }
+    if c.nulls.len() > 0 { while c.nulls.len() < c.n { c.nulls.push(0) } }
+    match t.kind {
+        .Null | .Extension => {},
+        .Variant => fail unsupported("writing variant columns"),
+        .Bool => {
+            let b = a.data.of(env)
+            for i in 0..n { c.data.push(if bit(b, a.off + lo + i) { 1 } else { 0 }) }
+            if c.nulls.len() > 0 { for i in old..c.n { if c.nulls[i] != 0 { c.data[i] = 0 } } }
+        },
+        .Prim | .Decimal => {
+            let b = a.data.of(env)
+            if a.width == c.w {
+                c.data.push_bytes(b[lo * c.w..(lo + n) * c.w])
+            } else {
+                for i in lo..lo + n {
+                    let v = b[i * a.width..(i + 1) * a.width]
+                    let sign: u8 = if v[a.width - 1] >= 128 { 255 } else { 0 }
+                    for k in 0..c.w { c.data.push(if k < a.width { v[k] } else { sign }) }
+                    for k in c.w..std.num.max(a.width, c.w) { if v[k] != sign && !c.is_null(old + i - lo) { fail Error.Usage { msg: "a decimal with more than ${t.precision} digits" } } }
+                }
+            }
+            if c.nulls.len() > 0 {
+                let w = c.w
+                for i in old..c.n { if c.nulls[i] != 0 { std.slice.fill(mut c.data[i * w..(i + 1) * w], 0) } }
+            }
+        },
+        .Utf8 | .Binary => {
+            let b = a.data.of(env)
+            // Texts that follow each other are copied together: `from..to` waits.
+            let from: u64 = 0
+            let to: u64 = 0
+            for i in 0..n {
+                let s = a.spans[a.at + lo + i]
+                if c.is_null(old + i) {
+                    c.spans.push(span(c.data.len() + to - from, 0))
+                    continue
+                }
+                if c.data.len() + to - from + span_len(s) > SPAN_MAX { fail unsupported("more than 4 GiB of text in one block") }
+                c.spans.push(span(c.data.len() + to - from, span_len(s)))
+                if span_start(s) != to {
+                    c.data.push_bytes(b[from..to])
+                    from = span_start(s)
+                }
+                to = span_start(s) + span_len(s)
+            }
+            c.data.push_bytes(b[from..to])
+        },
+        .List | .Map => {
+            // Elements that follow each other are copied together.
+            let from: u64 = 0
+            let to: u64 = 0
+            let at = c.kids[0].n
+            for i in 0..n {
+                let s = if c.is_null(old + i) { 0 } else { a.spans[a.at + lo + i] }
+                let len = span_len(s)
+                if at + len > SPAN_MAX { fail unsupported("more than 4 G elements in one block") }
+                c.spans.push(span(at, len))
+                at += len
+                if len == 0 { continue }
+                if span_start(s) != to {
+                    c.kids[0].add(t.kids[0], a.kids[0], env, from, to - from)?
+                    from = span_start(s)
+                }
+                to = span_start(s) + len
+            }
+            c.kids[0].add(t.kids[0], a.kids[0], env, from, to - from)?
+        },
+        .FixedSizeList => c.kids[0].add(t.kids[0], a.kids[0], env, lo * t.size, n * t.size)?,
+        .Struct => { for i in 0..t.kids.len() { c.kids[i].add(t.kids[i], a.kids[i], env, lo, n)? } },
+    }
+}
+
+/// A buffer of a file, and what it must be aligned to.
+pub struct Buf { data: Vec<u8>, align: u64, size: u64 }
+
+pub fn Buf.new(move data: Vec<u8>, align: u64) -> Buf {
+    let size = data.len()
+    Buf { data: move data, align, size }
+}
+
+/// A buffer that is only measured.
+pub fn Buf.sized(size: u64, align: u64) -> Buf { Buf { data: [], align, size } }
+
+/// A node of the tree of encodings of an array.
+pub struct Tree { enc: Enc, meta: Vec<u8> = [], bufs: Vec<Buf> = [], kids: Vec<Tree> = [] }
+
+/// The bytes it takes, about: this is what encodings are compared by.
+pub fn Tree.cost(t: Tree) -> u64 {
+    let n = 16 + t.meta.len()
+    for b in t.bufs { n += 8 + b.size }
+    for k in t.kids { n += k.cost() }
+    n
+}
+
+pub fn Enc.id(e: Enc) -> str {
+    match e {
+        .Null => "vortex.null",
+        .Bool => "vortex.bool",
+        .Primitive => "vortex.primitive",
+        .Struct => "vortex.struct",
+        .Constant => "vortex.constant",
+        .Ext => "vortex.ext",
+        .Masked => "vortex.masked",
+        .VarBin => "vortex.varbin",
+        .VarBinView => "vortex.varbinview",
+        .List => "vortex.list",
+        .ListView => "vortex.listview",
+        .FixedSizeList => "vortex.fixed_size_list",
+        .Map => "vortex.map",
+        .Decimal => "vortex.decimal",
+        .DecimalByteParts => "vortex.decimal_byte_parts",
+        .BitPacked => "fastlanes.bitpacked",
+        .FoR => "fastlanes.for",
+        .Rle => "fastlanes.rle",
+        .ZigZag => "vortex.zigzag",
+        .Sequence => "vortex.sequence",
+        .RunEnd => "vortex.runend",
+        .Dict => "vortex.dict",
+        .Sparse => "vortex.sparse",
+        .Alp => "vortex.alp",
+        .AlpRd => "vortex.alprd",
+        .DateTimeParts => "vortex.datetimeparts",
+        .Fsst => "vortex.fsst",
+        .OnPair => "vortex.onpair",
+        .Zstd => "vortex.zstd",
+        .Pco => "vortex.pco",
+        _ => "",
+    }
+}
+
+/// Bytes packed eight to one, a bit each, xored with `flip`.
+@overflow(wrap)
+priv fn pack_bits(v: [u8], flip: u8) -> Vec<u8> {
+    let n = v.len()
+    let out = Vec.zeroed_u8((n + 7) / 8)
+    for i in 0..n / 8 {
+        // Each byte is 0 or 1: the product brings the 8 bits to the top byte.
+        let x = std.bytes.load_u64_le(v, i * 8) * 0x0102_0408_1020_4080
+        out[i] = (x >> 56).to_u8() ^ (if flip == 0 { 0 } else { 255 })
+    }
+    for i in n / 8 * 8..n { if v[i] != flip { set_bit(mut out, i) } }
+    out
+}
+
+priv fn all_of(b: [u8]) -> bool { b.len() > 0 && count_ones(b) == b.len() }
+
+/// Adds the validity of an array as its last child, when it has a null.
+priv fn put_valid(mut kids: Vec<Tree>, nulls: [u8]) {
+    if nulls.len() == 0 || count_ones(nulls) == 0 { return }
+    if all_of(nulls) {
+        kids.push(Tree { enc: Enc.Constant, bufs: [Buf.new([0x10, 0], 1)] })
+        return
+    }
+    kids.push(Tree { enc: Enc.Bool, bufs: [Buf.new(pack_bits(nulls, 1), 1)] })
+}
+
+priv fn prim_tree(move data: Vec<u8>, w: u64, nulls: [u8]) -> Tree {
+    let t = Tree { enc: Enc.Primitive, bufs: [Buf.new(move data, w)] }
+    put_valid(mut t.kids, nulls)
+    t
+}
+
+/// The narrowest unsigned type that holds `max`.
+priv fn narrow(max: u64) -> PType { if max < 256 { .U8 } else if max < 65536 { .U16 } else if max < 1 << 32 { .U32 } else { .U64 } }
+
+priv fn ptype_num(p: PType) -> u64 {
+    match p { .U8 => 0, .U16 => 1, .U32 => 2, .U64 => 3, .I8 => 4, .I16 => 5, .I32 => 6, .I64 => 7, .F16 => 8, .F32 => 9, .F64 => 10 }
+}
+
+/// Numbers in `w` bytes each.
+@overflow(wrap)
+priv fn narrowed(v: [u64], w: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(v.len() * w)
+    narrow_into(mut out, v, w)
+    out
+}
+
+@overflow(wrap)
+priv fn narrow_into(mut out: [u8], v: [u64], w: u64) {
+    match w {
+        1 => { for i in 0..v.len() { out[i] = v[i].to_u8() } },
+        2 => { for i in 0..v.len() { std.bytes.store_u16_le_slice(mut out, i * 2, v[i].to_u16()) } },
+        4 => { for i in 0..v.len() { std.bytes.store_u32_le_slice(mut out, i * 4, v[i].to_u32()) } },
+        _ => { for i in 0..v.len() { std.bytes.store_u64_le_slice(mut out, i * 8, v[i]) } },
+    }
+}
+
+priv const VIEW_INLINE: u64 = 12
+
+/// A plain array of texts. The long ones are in buffers of 1 GiB at most: an offset has 31 bits.
+priv fn views_tree(c: Texts) -> Tree {
+    let n = c.spans.len()
+    let views = Vec.zeroed_u8(n * 16)
+    let long: Vec<u8> = []
+    let t = Tree { enc: Enc.VarBinView }
+    for i in 0..n {
+        let s = c.spans[i]
+        let len = span_len(s)
+        let from = span_start(s)
+        std.bytes.store_u32_le_slice(mut views, i * 16, len.to_u32())
+        if len <= VIEW_INLINE {
+            for k in 0..len { views[i * 16 + 4 + k] = c.data[from + k] }
+            continue
+        }
+        for k in 0..4 { views[i * 16 + 4 + k] = c.data[from + k] }
+        if long.len() > 0 && long.len() + len > 1 << 30 { t.bufs.push(Buf.new(std.mem.replace(mut long, []), 1)) }
+        std.bytes.store_u32_le_slice(mut views, i * 16 + 8, t.bufs.len().to_u32())
+        std.bytes.store_u32_le_slice(mut views, i * 16 + 12, long.len().to_u32())
+        long.push_bytes(c.data[from..from + len])
+    }
+    if long.len() > 0 { t.bufs.push(Buf.new(move long, 1)) }
+    t.bufs.push(Buf.new(move views, 16))
+    put_valid(mut t.kids, c.nulls)
+    t
+}
+
+/// Encodes a column. `level` says how hard to try.
+priv fn encode(t: DType, c: Col, level: Level, mut w: Tools) -> Tree fails { Error } {
+    match t.kind {
+        .Null => Tree { enc: Enc.Null },
+        .Variant => fail unsupported("writing variant columns"),
+        .Bool => encode_bools(c, level),
+        .Prim => {
+            if level == Level.None { return prim_tree(c.data.clone(), c.w, c.nulls) }
+            squeeze(top(level), c.nums(t.ptype), mut w)
+        },
+        .Decimal => encode_decimal(c, level, mut w),
+        .Utf8 | .Binary => {
+            let v = Texts { data: c.data, spans: c.spans, nulls: c.nulls }
+            if level == Level.None { views_tree(v) } else { squeeze_text(top(level), t.kind == Kind.Utf8, v, mut w) }
+        },
+        .Extension => {
+            let s = c.kids[0]
+            if level != Level.None && t.id == "vortex.timestamp" && s.w == 8 { return encode_time(t, s, level, mut w)? }
+            Tree { enc: Enc.Ext, kids: [encode(t.kids[0], s, level, mut w)?] }
+        },
+        .FixedSizeList => {
+            let out = Tree { enc: Enc.FixedSizeList, kids: [encode(t.kids[0], c.kids[0], level, mut w)?] }
+            put_valid(mut out.kids, c.nulls)
+            out
+        },
+        .Struct => {
+            let out = Tree { enc: Enc.Struct }
+            put_valid(mut out.kids, c.nulls)
+            for i in 0..t.kids.len() { out.kids.push(encode(t.kids[i], c.kids[i], level, mut w)?) }
+            out
+        },
+        .List => {
+            let n = c.kids[0].n
+            let p = narrow(n)
+            let ends: Vec<u64> = Vec.with_capacity(c.n + 1)
+            ends.push(0)
+            for s in c.spans { ends.push(span_start(s) + span_len(s)) }
+            let out = Tree { enc: Enc.List, kids: [encode(t.kids[0], c.kids[0], level, mut w)?] }
+            put_num(mut out.meta, 1, n)
+            put_num(mut out.meta, 2, ptype_num(p))
+            out.kids.push(encode_ints(p, move ends, level, mut w))
+            put_valid(mut out.kids, c.nulls)
+            out
+        },
+        .Map => {
+            let n = c.kids[0].n
+            let starts: Vec<u64> = Vec.with_capacity(c.n)
+            let sizes: Vec<u64> = Vec.with_capacity(c.n)
+            for s in c.spans {
+                starts.push(span_start(s))
+                sizes.push(span_len(s))
+            }
+            let list = Tree { enc: Enc.ListView, kids: [encode(t.kids[0], c.kids[0], level, mut w)?] }
+            put_num(mut list.meta, 1, n)
+            put_num(mut list.meta, 2, 2)
+            put_num(mut list.meta, 3, 2)
+            list.kids.push(encode_ints(PType.U32, move starts, level, mut w))
+            list.kids.push(encode_ints(PType.U32, move sizes, level, mut w))
+            put_valid(mut list.kids, c.nulls)
+            Tree { enc: Enc.Map, kids: [move list] }
+        },
+    }
+}
+
+/// How hard to try to make a file small. `Compact` also uses zstd and Pco, which are slower.
+@derive(Copy, Eq, Show)
+pub enum Level { None, Default, Compact }
+
+/// Buffers a task uses again.
+pub struct Tools {
+    index: Index = Index {},
+    texts: TextIndex = TextIndex {},
+    fsst: Fsst = Fsst {},
+    onpair: OnPair = OnPair {},
+    /// The logarithms of the first numbers, for Pco.
+    logs: Vec<f64> = [],
+    zstd: std.compress.zstd.CompressScratch = std.compress.zstd.CompressScratch.new(),
+}
+
+priv fn top(level: Level) -> At { At { compact: level == Level.Compact } }
+
+pub fn Col.nums(c: Col, p: PType) -> Nums { Nums { p, v: extend(c.data, p), nulls: if count_ones(c.nulls) > 0 { c.nulls.clone() } else { [] } } }
+
+priv fn encode_bools(c: Col, level: Level) -> Tree {
+    let ones = count_ones(c.data)
+    let null = c.null_count()
+    if level != Level.None && c.n > 0 {
+        if null == c.n { return null_tree() }
+        if ones == 0 || ones == c.n - null {
+            // Only one value, under the validity.
+            let k = Tree { enc: Enc.Constant, bufs: [Buf.new([0x10, if ones > 0 { 1 } else { 0 }], 1)] }
+            if null == 0 { return k }
+            let m = Tree { enc: Enc.Masked, kids: [move k] }
+            put_valid(mut m.kids, c.nulls)
+            return m
+        }
+    }
+    let t = Tree { enc: Enc.Bool, bufs: [Buf.new(pack_bits(c.data, 0), 1)] }
+    put_valid(mut t.kids, c.nulls)
+    t
+}
+
+/// Unsigned numbers without nulls.
+priv fn encode_ints(p: PType, move v: Vec<u64>, level: Level, mut w: Tools) -> Tree {
+    if level == Level.None { return prim_tree(narrowed(v, p.width()), p.width(), []) }
+    squeeze(top(level), Nums { p, v: move v }, mut w)
+}
+
+/// The narrowest signed type for `lo..=hi`.
+priv fn narrow_signed(lo: i64, hi: i64) -> PType {
+    if lo >= -128 && hi <= 127 { .I8 } else if lo >= -32768 && hi <= 32767 { .I16 } else if lo >= -2147483648 && hi <= 2147483647 { .I32 } else { .I64 }
+}
+
+/// Decimals that fit in 64 bits are integers of the narrowest type.
+@overflow(wrap)
+priv fn encode_decimal(c: Col, level: Level, mut w: Tools) -> Tree {
+    if level != Level.None {
+        if small_decimals(c) is .Some(v) {
+            let lo: i64 = 0
+            let hi: i64 = 0
+            for y in v {
+                lo = std.num.min(lo, y.to_i64())
+                hi = std.num.max(hi, y.to_i64())
+            }
+            let p = narrow_signed(lo, hi)
+            let k = squeeze(top(level).under(0), Nums { p, v: move v, nulls: if c.null_count() > 0 { c.nulls.clone() } else { [] } }, mut w)
+            let t = Tree { enc: Enc.DecimalByteParts, kids: [move k] }
+            put_field(mut t.meta, 1, ptype_num(p))
+            return t
+        }
+    }
+    let t = Tree { enc: Enc.Decimal, bufs: [Buf.new(c.data.clone(), std.num.min(c.w, 16))] }
+    put_num(mut t.meta, 1, std.u64.trailing_zeros(c.w))
+    put_valid(mut t.kids, c.nulls)
+    t
+}
+
+@overflow(wrap)
+priv fn small_decimals(c: Col) -> Option<Vec<u64>> {
+    if c.w <= 8 { return .Some(extend(c.data, match c.w { 1 => PType.I8, 2 => PType.I16, 4 => PType.I32, _ => PType.I64 })) }
+    let v: Vec<u64> = Vec.with_capacity(c.n)
+    let words = c.w / 8
+    for i in 0..c.n {
+        let y = std.bytes.load_u64_le(c.data, i * c.w)
+        let sign: u64 = 0 - (y >> 63)
+        for k in 1..words { if std.bytes.load_u64_le(c.data, i * c.w + 8 * k) != sign { return .None } }
+        v.push(y)
+    }
+    .Some(v)
+}
+
+/// Timestamps as days, seconds of the day and ticks, or as integers when that is smaller.
+@overflow(wrap)
+priv fn encode_time(t: DType, c: Col, level: Level, mut w: Tools) -> Tree fails { Error } {
+    let ticks = t.ticks()?.to_i64()
+    let n = c.nums(PType.I64)
+    let days = Nums { p: PType.I64, v: Vec.with_capacity(c.n), nulls: n.nulls.clone() }
+    let secs = Nums { p: PType.I32, v: Vec.with_capacity(c.n) }
+    let subs = Nums { p: PType.I32, v: Vec.with_capacity(c.n) }
+    let lo: i64 = 0
+    let hi: i64 = 0
+    for y in n.v {
+        let s = y.to_i64() / ticks
+        let d = s / 86400
+        lo = std.num.min(lo, d)
+        hi = std.num.max(hi, d)
+        days.v.push(d.to_u64())
+        secs.v.push((s - d * 86400).to_u64())
+        subs.v.push((y.to_i64() - s * ticks).to_u64())
+    }
+    days.p = narrow_signed(lo, hi)
+    let x = top(level).under(0)
+    let parts = Tree { enc: Enc.DateTimeParts, kids: [squeeze(x, days, mut w), squeeze(x, secs, mut w), squeeze(x, subs, mut w)] }
+    put_field(mut parts.meta, 1, ptype_num(days.p))
+    put_field(mut parts.meta, 2, 6)
+    put_field(mut parts.meta, 3, 6)
+    let whole = Tree { enc: Enc.Ext, kids: [squeeze(top(level), n, mut w)] }
+    if parts.cost() < whole.cost() { parts } else { whole }
+}

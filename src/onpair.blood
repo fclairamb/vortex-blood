@@ -1,0 +1,270 @@
+/// OnPair: a dictionary of at most 4096 tokens of 1 to 16 bytes, and each text as the codes of the
+/// longest tokens that cover it. The 256 bytes are the first tokens. The training reads a part of
+/// the texts, and makes a token of two that follow each other often enough. The threshold moves so
+/// that the dictionary is full when the training ends. This follows the onpair crate (0.3.0).
+namespace vortex
+
+priv const TOKENS: u64 = 4096
+priv const TOKEN_MAX: u64 = 16
+priv const TOKEN_SLOTS: u64 = 1 << 15
+
+pub struct OnPair {
+    /// The bytes of each token, as two words, and its length.
+    lo: Vec<u64> = Vec.filled(4096, 0),
+    hi: Vec<u64> = Vec.filled(4096, 0),
+    len: Vec<u8> = Vec.filled(4096, 0),
+    n: u64 = 0,
+    /// A hash table of the tokens: the number of one, plus 1.
+    slots: Vec<u16> = Vec.filled(32768, 0),
+    /// By a hash of the first 2, 3, 4, 8 or 12 bytes of a token: a bit for each length there is.
+    starts: Vec<u16> = Vec.filled(32768, 0),
+    rank: Vec<u16> = Vec.filled(4096, 0),
+    pairs: Index = Index {},
+    count: Vec<u8> = [],
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slot1(a: u64) -> u64 { (a * 0x9e37_79b9_7f4a_7c15) >> 49 }
+
+@inline(always)
+@overflow(wrap)
+priv fn slot2(a: u64, b: u64) -> u64 { slot1(a ^ ((b << 29) | (b >> 35))) }
+
+@inline(always)
+@overflow(wrap)
+priv fn slot12(a: u64, b: u64) -> u64 { ((a * 0x9e37_79b9_7f4a_7c15) ^ ((b << 32) * 0xc2b2_ae3d_27d4_eb4f)) >> 49 }
+
+@inline(always)
+@overflow(wrap)
+priv fn head_mask(l: u64) -> u64 { if l >= 8 { 0xffff_ffff_ffff_ffff } else { (1u64 << (8 * l)) - 1 } }
+
+@inline(always)
+@overflow(wrap)
+priv fn tail_mask(l: u64) -> u64 { if l >= 16 { 0xffff_ffff_ffff_ffff } else if l <= 8 { 0 } else { (1u64 << (8 * (l - 8))) - 1 } }
+
+@overflow(wrap)
+pub fn OnPair.reset(mut p: OnPair) {
+    std.slice.fill(mut p.slots[0..TOKEN_SLOTS], 0)
+    std.slice.fill(mut p.starts[0..TOKEN_SLOTS], 0)
+    p.n = 0
+    for b in 0..256 { p.add(b, 0, 1) }
+}
+
+/// Adds the token of `l` bytes of two words.
+@overflow(wrap)
+pub fn OnPair.add(mut p: OnPair, a: u64, b: u64, l: u64) {
+    let id = p.n
+    p.lo[id] = a
+    p.hi[id] = b
+    p.len[id] = l.to_u8()
+    p.n += 1
+    if l >= 2 {
+        let s = if l >= 12 { slot12(a, b) } else if l >= 8 { slot1(a) } else if l >= 4 { slot1(a << 32) } else { slot1(a << (64 - 8 * l)) }
+        p.starts[s] = p.starts[s] | (1u64 << (l - 1)).to_u16()
+    }
+    let i = slot2(a, b)
+    while p.slots[i] != 0 { i = (i + 1) & (TOKEN_SLOTS - 1) }
+    p.slots[i] = (id + 1).to_u16()
+}
+
+/// The longest token that starts the bytes of two words, of which `left` count: its number in the
+/// low 16 bits, and its length.
+@inline(always)
+@overflow(wrap)
+priv fn longest_token(starts: [u16], slots: [u16], lo: [u64], hi: [u64], len: [u8], a: u64, b: u64, left: u64) -> u64 {
+    let c = (starts[slot1(a << 48)].to_u64() & 0x2) | (starts[slot1(a << 40)].to_u64() & 0x4) | (starts[slot1(a << 32)].to_u64() & 0x78)
+    c = c | (starts[slot1(a)].to_u64() & 0x780) | (starts[slot12(a, b)].to_u64() & 0xf800)
+    c = (c & ((1u64 << left) - 1)) | 1
+    loop {
+        let l = bit_len(c)
+        c = c ^ (1u64 << (l - 1))
+        let x = a & head_mask(l)
+        let y = b & tail_mask(l)
+        let i = slot2(x, y)
+        while slots[i] != 0 {
+            let id = slots[i].to_u64() - 1
+            if lo[id] == x && hi[id] == y && len[id].to_u64() == l { return id | (l << 16) }
+            i = (i + 1) & (TOKEN_SLOTS - 1)
+        }
+    }
+}
+
+@inline
+pub fn OnPair.find(p: OnPair, d: [u8], at: u64, end: u64) -> u64 {
+    let b = if at + 8 < end { word_at(d, at + 8, end) } else { 0 }
+    longest_token(p.starts, p.slots, p.lo, p.hi, p.len, word_at(d, at, end), b, std.num.min(end - at, 16))
+}
+
+/// The rows the training reads, in a random order: enough of them to have `budget` bytes.
+@overflow(wrap)
+priv fn training_rows(t: Texts, budget: u64, total: u64) -> Vec<u64> {
+    let n = t.spans.len()
+    let out: Vec<u64> = t.spans.to_vec()
+    let seed: u64 = 42
+    let held: u64 = 0
+    for i in 0..n {
+        let j = i + splitmix(mut seed) % (n - i)
+        out.swap(i, j)
+        held += span_len(out[i])
+        if held > budget && budget <= total / 2 {
+            out.truncate(i + 1)
+            break
+        }
+    }
+    out
+}
+
+/// Makes the dictionary, from `share` percent of the bytes. The tokens end up sorted.
+@overflow(wrap)
+pub fn OnPair.train(mut p: OnPair, t: Texts, share: u64) {
+    p.reset()
+    p.pairs.reset()
+    p.count.clear()
+    let total = t.bytes()
+    let budget = total * share / 100
+    let room = TOKENS - 256
+    let threshold: u64 = 2
+    let made: u64 = 0
+    let read: u64 = 0
+    let made_then: u64 = 0
+    let read_then: u64 = 0
+    let check: u64 = 64
+    let rows = training_rows(t, budget, total)
+    for s in rows {
+        let at = span_start(s)
+        let end = at + span_len(s)
+        if at == end { continue }
+        let prev = p.find(t.data, at, end)
+        at += prev >> 16
+        read += prev >> 16
+        while at < end && read <= budget && p.n < TOKENS {
+            let cur = p.find(t.data, at, end)
+            let l = cur >> 16
+            read += l
+            if read > budget { break }
+            let both = (prev >> 16) + l
+            if both <= TOKEN_MAX {
+                let c = p.pairs.code(((prev & 0xffff) << 12) | (cur & 0xffff))
+                if c == p.count.len() { p.count.push(0) }
+                if p.count[c] < 255 { p.count[c] += 1 }
+                if p.count[c].to_u64() >= threshold {
+                    p.count[c] = 0
+                    let from = at + l - both
+                    let hi = if both > 8 { word_at(t.data, from + 8, at + l) } else { 0 }
+                    p.add(word_at(t.data, from, std.num.min(from + 8, at + l)), hi, both)
+                    at += l
+                    prev = (p.n - 1) | (both << 16)
+                    made += 1
+                    if made >= check {
+                        let recent = if read > read_then { (made - made_then).to_f64() / (read - read_then).to_f64() } else { 1e9 }
+                        let tokens = if room > made { room - made } else { 1 }
+                        let bytes = if budget > read { budget - read } else { 1 }
+                        let ratio = recent / (tokens.to_f64() / bytes.to_f64())
+                        if ratio > 2.0 && threshold < 255 { threshold += 1 } else if ratio < 0.5 && threshold > 2 { threshold -= 1 }
+                        made_then = made
+                        read_then = read
+                        check = made + 64
+                    }
+                    continue
+                }
+            }
+            prev = cur
+            at += l
+        }
+        if read > budget || p.n == TOKENS { break }
+    }
+}
+
+/// The numbers of the tokens in the order of their bytes.
+@overflow(wrap)
+pub fn OnPair.sorted(mut p: OnPair) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..p.n { ids.push(i) }
+    let lo: [u64] = p.lo
+    let hi: [u64] = p.hi
+    let len: [u8] = p.len
+    ids.sort_unstable_by { (a: u64, b: u64) -> Ordering =>
+        let x = std.u64.swap_bytes(lo[a]).cmp(std.u64.swap_bytes(lo[b]))
+        if x != Ordering.Equal { return x }
+        let y = std.u64.swap_bytes(hi[a]).cmp(std.u64.swap_bytes(hi[b]))
+        if y != Ordering.Equal { return y }
+        len[a].cmp(len[b])
+    }
+    for r in 0..ids.len() { p.rank[ids[r]] = r.to_u16() }
+    ids
+}
+
+/// Writes the codes of a text to `out` from `o`, and gives where they end.
+@inline
+@overflow(wrap)
+pub fn OnPair.text(p: OnPair, d: [u8], from: u64, end: u64, mut out: [u16], o: u64) -> u64 {
+    let starts: [u16] = p.starts
+    let slots: [u16] = p.slots
+    let lo: [u64] = p.lo
+    let hi: [u64] = p.hi
+    let len: [u8] = p.len
+    let rank: [u16] = p.rank
+    let at = from
+    let to = o
+    while at < end {
+        let b = if at + 8 < end { word_at(d, at + 8, end) } else { 0 }
+        let k = longest_token(starts, slots, lo, hi, len, word_at(d, at, end), b, std.num.min(end - at, 16))
+        out[to] = rank[k & 0xffff]
+        to += 1
+        at += k >> 16
+    }
+    to
+}
+
+/// Numbers in the narrowest type that holds them.
+priv fn narrowest(move v: Vec<u64>) -> Nums {
+    let top: u64 = 0
+    for y in v { top = std.num.max(top, y) }
+    Nums { p: narrow(top), v: move v }
+}
+
+@overflow(wrap)
+priv fn onpair(x: At, t: Texts, mut tools: Tools) -> Tree {
+    let rows = t.spans.len()
+    // A small sample needs a larger part of it to make a good dictionary.
+    tools.onpair.train(t, if x.trial { 50 } else { 15 })
+    let order = tools.onpair.sorted()
+    let dict: Vec<u8> = []
+    let offs: Vec<u64> = [0]
+    for id in order {
+        let l = tools.onpair.len[id].to_u64()
+        let w = narrowed([tools.onpair.lo[id], tools.onpair.hi[id]], 8)
+        dict.push_bytes(w[0..l])
+        offs.push(dict.len())
+    }
+    // The last token is read as 16 bytes.
+    while dict.len() < offs[offs.len() - 2] + TOKEN_MAX { dict.push(0) }
+    let codes: Vec<u16> = Vec.filled(t.bytes(), 0)
+    let ends: Vec<u64> = Vec.with_capacity(rows + 1)
+    let lens: Vec<u64> = Vec.with_capacity(rows)
+    ends.push(0)
+    let o: u64 = 0
+    for s in t.spans {
+        o = tools.onpair.text(t.data, span_start(s), span_start(s) + span_len(s), mut codes, o)
+        ends.push(o)
+        lens.push(span_len(s))
+    }
+    let wide: Vec<u64> = Vec.with_capacity(o)
+    for i in 0..o { wide.push(codes[i].to_u64()) }
+    let kids = [narrowest(move offs), narrowest(move wide), narrowest(move ends), narrowest(move lens)]
+    let r = Tree { enc: Enc.OnPair, bufs: [Buf.new(move dict, 8)] }
+    put_num(mut r.meta, 1, ptype_num(kids[3].p))
+    put_num(mut r.meta, 3, order.len())
+    put_num(mut r.meta, 4, o)
+    put_num(mut r.meta, 5, ptype_num(kids[0].p))
+    put_num(mut r.meta, 6, ptype_num(kids[1].p))
+    put_num(mut r.meta, 7, ptype_num(kids[2].p))
+    for i in 0..4 {
+        // A trial only packs them: trying every scheme on the four would take longer than the rest.
+        let k = if x.trial && (i != 1 || !x.compact) { bitpack(x, kids[i]) ?? leaf(x, kids[i]) } else { child(x, 0, kids[i], mut tools) }
+        r.kids.push(move k)
+    }
+    valid_kid(x, mut r.kids, t.nulls)
+    r
+}

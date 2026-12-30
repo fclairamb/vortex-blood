@@ -1,6 +1,6 @@
 //! Runs the cases of bench/cases.json with the Rust reference and prints one JSON line per
 //! case and thread count: {"case", "threads", "ns_per_op", "rows_per_s", "mb_per_s"}.
-//! It is tools/bench-rust of vortex-go for the cases that read, with one difference: a scan
+//! It is tools/bench-rust of vortex-go with one difference: a scan
 //! does not include the time to open the file.
 //!
 //! Every case is run `runs` times after one warm-up run.
@@ -12,11 +12,18 @@ use std::time::Instant;
 
 use futures::StreamExt;
 use serde_json::Value;
+use vortex::array::stream::ArrayStreamAdapter;
 use vortex::VortexSessionDefault;
 use vortex::expr::{col, lit, lt, root, select};
 use vortex::array::{ArrayRef, IntoArray, RecursiveCanonical, VortexSessionExecute};
 use vortex::error::VortexResult;
-use vortex::file::{OpenOptionsSessionExt, VortexFile};
+use vortex::buffer::ByteBufferMut;
+use vortex::compressor::BtrBlocksCompressorBuilder;
+use vortex::file::{OpenOptionsSessionExt, VortexFile, WriteOptionsSessionExt, WriteStrategyBuilder};
+
+/// The rows a write case writes: the first rows of the data file, like the two other harnesses.
+const WRITE_ROWS: u64 = 1 << 20;
+
 use vortex::session::VortexSession;
 
 struct Args {
@@ -129,6 +136,53 @@ fn str_list(v: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The chunks a write case writes: the first rows of the data file, decoded.
+async fn write_input(session: &VortexSession, path: &Path) -> VortexResult<(Vec<ArrayRef>, StructArrayDType)> {
+    let file = session.open_options().open_path(path).await?;
+    let dtype = file.dtype().clone();
+    let n = file.row_count().min(WRITE_ROWS);
+    let mut stream = file.scan()?.with_row_range(0..n).into_array_stream()?;
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let mut ctx = session.create_execution_ctx();
+        chunks.push(chunk?.execute::<RecursiveCanonical>(&mut ctx)?.0.into_array());
+    }
+    Ok((chunks, dtype))
+}
+
+type StructArrayDType = vortex::dtype::DType;
+
+async fn write(
+    session: &VortexSession,
+    chunks: &[ArrayRef],
+    dtype: &StructArrayDType,
+    mode: &str,
+) -> VortexResult<Done> {
+    let strategy = match mode {
+        "default" => WriteStrategyBuilder::from_session(session).build(),
+        "compact" => WriteStrategyBuilder::from_session(session)
+            .with_btrblocks_builder(BtrBlocksCompressorBuilder::from_session(session).with_compact())
+            .build(),
+        // No compression: the compressor has no scheme, so every column is written as it is.
+        "none" => WriteStrategyBuilder::from_session(session)
+            .with_btrblocks_builder(BtrBlocksCompressorBuilder::empty())
+            .build(),
+        _ => panic!("compression {mode}"),
+    };
+    let mut out = ByteBufferMut::empty();
+    let stream = ArrayStreamAdapter::new(
+        dtype.clone(),
+        futures::stream::iter(chunks.to_vec().into_iter().map(Ok)),
+    );
+    session
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut out, stream)
+        .await?;
+    let rows = chunks.iter().map(|c| c.len() as u64).sum();
+    Ok(Done { rows, bytes: out.len() as u64 })
+}
+
 fn main() {
     let args = parse_args();
     let spec: Value = serde_json::from_slice(&fs::read(&args.cases).expect("cases file")).expect("cases JSON");
@@ -160,6 +214,11 @@ async fn run(args: &Args, spec: &Value, threads: usize) {
         };
         let range = || (data["range"][0].as_f64().unwrap(), data["range"][1].as_f64().unwrap());
 
+        let input = if op.starts_with("write_") {
+            Some(write_input(&session, &path).await.expect("write input"))
+        } else {
+            None
+        };
         // The scans of a case share an open file, like those of the Go and Blood harnesses.
         let file = session.open_options().open_path(&path).await.expect("open");
         let mut times = Vec::new();
@@ -176,6 +235,10 @@ async fn run(args: &Args, spec: &Value, threads: usize) {
                 "scan_3col" => scan(&session, &file, threads, project(), None, None).await,
                 "scan_filter" => scan(&session, &file, threads, project(), Some(filter()), None).await,
                 "scan_range" => scan(&session, &file, threads, None, None, Some(range())).await,
+                _ if op.starts_with("write_") => {
+                    let (chunks, dtype) = input.as_ref().unwrap();
+                    write(&session, chunks, dtype, &op["write_".len()..]).await
+                }
                 _ => panic!("operation {op}"),
             }
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -196,6 +259,7 @@ async fn run(args: &Args, spec: &Value, threads: usize) {
                     "ns_per_op": ns,
                     "rows_per_s": last.rows as f64 / s,
                     "mb_per_s": last.bytes as f64 / s / 1e6,
+                    "bytes": last.bytes,
                 })
             );
         }

@@ -1,0 +1,421 @@
+/// Compresses text: constants, dictionaries, FSST, OnPair, offsets and zstd.
+namespace vortex
+
+/// Texts to compress. The spans can point to the same bytes, or leave some out.
+@derive(Copy)
+pub struct Texts { data: [u8], spans: [u64], nulls: [u8] }
+
+@inline
+pub fn Texts.is_null(t: Texts, i: u64) -> bool { t.nulls.len() > 0 && t.nulls[i] != 0 }
+
+@inline
+pub fn Texts.get(t: Texts, i: u64) -> [u8] from { t } { t.data[span_start(t.spans[i])..span_start(t.spans[i]) + span_len(t.spans[i])] }
+
+pub fn Texts.cost(t: Texts) -> u64 {
+    let k = NODE + 2 * BUFFER + 16 * t.spans.len() + valid_cost(t.nulls, t.spans.len())
+    for s in t.spans { if span_len(s) > VIEW_INLINE { k += span_len(s) } }
+    k
+}
+
+pub fn Texts.bytes(t: Texts) -> u64 {
+    let k: u64 = 0
+    for s in t.spans { k += span_len(s) }
+    k
+}
+
+/// 8 bytes of `d` from `at`, with zeros in place of what is past `end`.
+@inline(always)
+@overflow(wrap)
+priv fn word_at(d: [u8], at: u64, end: u64) -> u64 {
+    if at + 8 <= end { return std.bytes.load_u64_le(d, at) }
+    if at >= end { return 0 }
+    if at + 8 <= d.len() { return std.bytes.load_u64_le(d, at) & low_mask(8 * (end - at)) }
+    let v: u64 = 0
+    for i in at..end { v = v | (d[i].to_u64() << (8 * (i - at))) }
+    v
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_text(d: [u8], at: u64, len: u64) -> u64 {
+    let h = (len + 1) * 0x9e37_79b9_7f4a_7c15
+    let i = at
+    let end = at + len
+    while i < end {
+        h = (h ^ word_at(d, i, end)) * 0xbf58_476d_1ce4_e5b9
+        h = h ^ (h >> 32)
+        i += 8
+    }
+    h
+}
+
+/// Texts with a number each, in the order they came: a hash table that keeps their hashes.
+pub struct TextIndex { hashes: Vec<u64> = Vec.filled(1024, 0), codes: Vec<u32> = Vec.filled(1024, 0), size: u64 = 1024, spans: Vec<u64> = [] }
+
+pub fn TextIndex.reset(mut t: TextIndex) {
+    t.size = 1024
+    t.spans.clear()
+    std.slice.fill(mut t.codes[0..1024], 0)
+}
+
+/// The number of a text of `d`. A new one has the number `spans.len()` had.
+@overflow(wrap)
+pub fn TextIndex.code(mut t: TextIndex, d: [u8], s: u64) -> u64 { t.code_in(d, d, s) }
+
+/// Like `code`, but the texts that have a number are in `kept`. The caller moves the span of a
+/// new one there.
+@overflow(wrap)
+pub fn TextIndex.code_in(mut t: TextIndex, kept: [u8], d: [u8], s: u64) -> u64 {
+    let len = span_len(s)
+    let h = hash_text(d, span_start(s), len)
+    let m = t.size - 1
+    let i = h & m
+    while t.codes[i] != 0 {
+        if t.hashes[i] == h {
+            let k = t.codes[i].to_u64() - 1
+            let o = t.spans[k]
+            if span_len(o) == len && kept[span_start(o)..span_start(o) + len] == d[span_start(s)..span_start(s) + len] { return k }
+        }
+        i = (i + 1) & m
+    }
+    t.hashes[i] = h
+    t.spans.push(s)
+    t.codes[i] = t.spans.len().to_u32()
+    if 2 * t.spans.len() > t.size { t.grow() }
+    t.spans.len() - 1
+}
+
+pub fn TextIndex.grow(mut t: TextIndex) {
+    let old = t.size
+    let hashes = std.mem.replace(mut t.hashes, Vec.filled(old * 2, 0))
+    let codes = std.mem.replace(mut t.codes, Vec.filled(old * 2, 0))
+    t.size = old * 2
+    for i in 0..old {
+        if codes[i] == 0 { continue }
+        let k = hashes[i] & (t.size - 1)
+        while t.codes[k] != 0 { k = (k + 1) & (t.size - 1) }
+        t.hashes[k] = hashes[i]
+        t.codes[k] = codes[i]
+    }
+}
+
+/// Compresses texts: the smallest array, which is the plain one when nothing is smaller.
+priv fn squeeze_text(x: At, utf8: bool, t: Texts, mut tools: Tools) -> Tree {
+    let rows = t.spans.len()
+    let plain = t.cost()
+    if rows == 0 { return views_leaf(x, t) }
+    if constant_text(x, utf8, t) is .Some(c) { if c.cost() < plain { return c } }
+    let valid = rows - count_ones(t.nulls)
+    let list: Vec<Scheme> = []
+    let dict = !x.deep() && x.takes(X_DICT) && valid > 0
+    let all = x.trial || sample_runs(rows).len() == 1
+    if dict && all { list.push(Scheme.Dict) }
+    if utf8 && valid > 0 {
+        list.push(Scheme.Fsst)
+        list.push(Scheme.OnPair)
+    }
+    if !utf8 { list.push(Scheme.VarBin) }
+    if x.compact { list.push(Scheme.Zstd) }
+    let runs = sample_runs(rows)
+    let y = x
+    y.trial = true
+    if all {
+        let (best, cost) = smallest_text(y, utf8, t, rows, list, mut tools)
+        if best == Scheme.Plain || cost >= plain { return views_leaf(x, t) }
+        return apply_text(x, utf8, best, t, mut tools)
+    }
+    let spans: Vec<u64> = Vec.with_capacity(runs.len() * 64)
+    let nulls: Vec<u8> = []
+    for r in runs {
+        push_words(mut spans, t.spans[r.0..r.0 + r.1])
+        if t.nulls.len() > 0 { nulls.push_bytes(t.nulls[r.0..r.0 + r.1]) }
+    }
+    if count_ones(nulls) == 0 { nulls = [] }
+    let s = Texts { data: t.data, spans, nulls }
+    let splain = s.cost()
+    // The dictionary is measured on all the rows, when it has a chance: a sample misses most of
+    // the repeats of a column that has thousands of values.
+    let (best, cost) = smallest_text(y, utf8, s, rows, list, mut tools)
+    if dict {
+        let ratio = splain.to_f64() / std.num.max(cost, 1).to_f64()
+        match admit_dict(t, valid, plain, std.num.max(ratio, 1.0), mut tools) {
+            .Reject => {},
+            .Sample => {
+                let k = apply_text(y, utf8, Scheme.Dict, s, mut tools).cost()
+                if k < cost {
+                    best = Scheme.Dict
+                    cost = k
+                }
+            },
+            .Build => {
+                let d = apply_text(x, utf8, Scheme.Dict, t, mut tools)
+                if best == Scheme.Plain || plain.to_f64() / d.cost().to_f64() > ratio { return if d.cost() < plain { d } else { views_leaf(x, t) } }
+                let o = apply_text(x, utf8, best, t, mut tools)
+                let small = if o.cost() < d.cost() { o } else { d }
+                return if small.cost() < plain { small } else { views_leaf(x, t) }
+            },
+        }
+    }
+    if best == Scheme.Plain { return views_leaf(x, t) }
+    let o = apply_text(x, utf8, best, t, mut tools)
+    if o.cost() < plain { o } else { views_leaf(x, t) }
+}
+
+/// The best scheme of the list for the texts of a sample of `rows` rows. What does not grow with
+/// the rows, like a table of symbols, counts for the share of the rows the sample has.
+priv fn smallest_text(x: At, utf8: bool, t: Texts, rows: u64, list: [Scheme], mut tools: Tools) -> (Scheme, u64) {
+    let best = Scheme.Plain
+    let cost = t.cost()
+    for s in list {
+        let o = apply_text(x, utf8, s, t, mut tools)
+        let fixed: u64 = match o.enc {
+            .Fsst => o.bufs[0].size + o.bufs[1].size,
+            .OnPair => o.bufs[0].size + o.kids[0].cost() - NODE - BUFFER + padding(o.kids[2], t.spans.len() + 1) + (if o.kids[1].enc == Enc.Pco { o.kids[1].bufs[0].size } else { 0 }),
+            _ => 0,
+        }
+        let k = o.cost() - fixed + (fixed * t.spans.len() + rows - 1) / rows
+        if k < cost {
+            best = s
+            cost = k
+        }
+    }
+    (best, cost)
+}
+
+/// What fills the last block of a packed array of `n` numbers. The offsets of a sample of 1024 texts
+/// are 1025, so half of their two blocks is empty.
+priv fn padding(t: Tree, n: u64) -> u64 {
+    if t.enc != Enc.BitPacked { return 0 }
+    let full = (n + BLOCK - 1) / BLOCK * BLOCK
+    t.bufs[0].size * (full - n) / full
+}
+
+priv fn apply_text(x: At, utf8: bool, s: Scheme, t: Texts, mut tools: Tools) -> Tree {
+    match s {
+        .Dict => dict_text(x, utf8, t, mut tools),
+        .Fsst => fsst(x, t, mut tools),
+        .OnPair => onpair(x, t, mut tools),
+        .VarBin => varbin(x, t, mut tools),
+        .Zstd => zstd_text(x, t, mut tools),
+        _ => views_leaf(x, t),
+    }
+}
+
+@derive(Copy, Eq)
+enum Admit { Build, Reject, Sample }
+
+/// The distinct values of runs of rows.
+struct Probe { rows: u64 = 0, distinct: u64 = 0, once: u64 = 0, twice: u64 = 0, pairs: u64 = 0, changes: u64 = 0, all: bool = false, large: bool = false }
+
+@overflow(wrap)
+priv fn probe(t: Texts, size: u64, mut ix: Index) -> Probe {
+    let p = Probe {}
+    let n = t.spans.len()
+    let runs: Vec<(u64, u64)> = []
+    if size * 128 >= n {
+        runs.push((0, n))
+        p.all = true
+    } else {
+        let part = n / 128
+        let seed: u64 = 1_234_567_890
+        for i in 0..128 { runs.push((i * part + splitmix(mut seed) % (part - size + 1), size)) }
+    }
+    let held: u64 = 0
+    for r in runs { for i in r.0..r.0 + r.1 { held += span_len(t.spans[i]) } }
+    if held > 1 << 20 {
+        p.large = true
+        return p
+    }
+    ix.reset()
+    let count: Vec<u64> = []
+    for r in runs {
+        let prev: u64 = 0
+        for i in r.0..r.0 + r.1 {
+            let null = t.is_null(i)
+            // A null has a hash of its own.
+            let h = if null { 1 } else { hash_text(t.data, span_start(t.spans[i]), span_len(t.spans[i])) }
+            if i > r.0 {
+                p.pairs += 1
+                if h != prev { p.changes += 1 }
+            }
+            prev = h
+            if null { continue }
+            p.rows += 1
+            let c = ix.code(h)
+            if c == count.len() { count.push(0) }
+            count[c] += 1
+        }
+    }
+    p.distinct = count.len()
+    for c in count {
+        if c == 1 { p.once += 1 }
+        if c == 2 { p.twice += 1 }
+    }
+    p
+}
+
+/// Whether a dictionary of all the rows can beat the best ratio: a model of its size, from an
+/// estimate of the distinct values (Chao1).
+@overflow(wrap)
+priv fn Probe.admit(p: Probe, t: Texts, valid: u64, bytes: u64, plain: u64, best: f64) -> Admit {
+    let d = p.distinct.to_f64()
+    let ones = p.once.to_f64()
+    let distinct = if p.all { d } else {
+        let unseen = if p.twice > 0 { ones * ones / (2.0 * p.twice.to_f64()) } else { ones * (ones - 1.0) / 2.0 }
+        std.f64.min(d + unseen, valid.to_f64())
+    }
+    let rows = t.spans.len().to_f64()
+    let mean = bytes.to_f64() / valid.to_f64()
+    let entries = if valid < t.spans.len() { distinct + 1.0 } else { distinct }
+    let values = entries * (mean + 16.0) / std.f64.min(best, 8.0)
+    let starts = if p.pairs == 0 { 1.0 } else { std.f64.max(p.changes.to_f64() / p.pairs.to_f64(), 1.0 / 64.0) }
+    let codes = rows * starts * std.f64.ceil(std.f64.log2(std.f64.max(entries, 2.0))) / 8.0
+    if plain.to_f64() / std.f64.max(values + codes, 1.0) <= best { return Admit.Reject }
+    if entries > 65536.0 || distinct * mean > 4194304.0 { return Admit.Sample }
+    Admit.Build
+}
+
+priv fn admit_dict(t: Texts, valid: u64, plain: u64, best: f64, mut tools: Tools) -> Admit {
+    let bytes = t.bytes()
+    let head = probe(t, 16, mut tools.index)
+    if !head.large && head.rows > 0 && head.distinct == head.rows && (head.all || head.rows >= 1024) {
+        if head.admit(t, valid, bytes, plain, best) == Admit.Reject { return Admit.Reject }
+    }
+    let p = probe(t, 64, mut tools.index)
+    if p.large || p.rows == 0 { return Admit.Sample }
+    p.admit(t, valid, bytes, plain, best)
+}
+
+priv fn views_leaf(x: At, t: Texts) -> Tree {
+    if !x.trial { return views_tree(t) }
+    let o = Tree { enc: Enc.VarBinView, bufs: [Buf.sized(t.cost() - NODE - 2 * BUFFER - valid_cost(t.nulls, t.spans.len()), 16)] }
+    valid_kid(x, mut o.kids, t.nulls)
+    o
+}
+
+priv fn constant_text(x: At, utf8: bool, t: Texts) -> Option<Tree> {
+    let rows = t.spans.len()
+    let at: u64 = 0
+    while at < rows && t.is_null(at) { at += 1 }
+    if at == rows { return .Some(null_tree()) }
+    let first = t.get(at)
+    for i in at..rows { if !t.is_null(i) && t.get(i) != first { return .None } }
+    let v: Vec<u8> = []
+    put_bytes(mut v, if utf8 { 7 } else { 8 }, first)
+    let c = Tree { enc: Enc.Constant, bufs: [Buf.new(move v, 1)] }
+    if t.nulls.len() == 0 { return .Some(c) }
+    let m = Tree { enc: Enc.Masked, kids: [move c] }
+    valid_kid(x, mut m.kids, t.nulls)
+    .Some(m)
+}
+
+priv fn dict_text(x: At, utf8: bool, t: Texts, mut tools: Tools) -> Tree {
+    let rows = t.spans.len()
+    let codes: Vec<u64> = Vec.filled(rows, 0)
+    let null = NO_ROW
+    let ix = std.mem.replace(mut tools.texts, TextIndex { hashes: [], codes: [] })
+    if ix.codes.len() == 0 { ix = TextIndex {} }
+    ix.reset()
+    // The null takes the number after the values that came before it.
+    for i in 0..rows {
+        if t.is_null(i) {
+            if null == NO_ROW { null = ix.spans.len() }
+            codes[i] = null
+            continue
+        }
+        if i > 0 && t.spans[i] == t.spans[i - 1] && !t.is_null(i - 1) {
+            codes[i] = codes[i - 1]
+            continue
+        }
+        let c = ix.code(t.data, t.spans[i])
+        codes[i] = if null != NO_ROW && c >= null { c + 1 } else { c }
+    }
+    let spans = ix.spans.clone()
+    tools.texts = move ix
+    let nulls: Vec<u8> = []
+    if null != NO_ROW {
+        insert(mut spans, null, 0)
+        nulls = Vec.filled(spans.len(), 0)
+        nulls[null] = 1
+    }
+    let n = spans.len()
+    let p = narrow(n - 1)
+    let kids: Vec<Tree> = [child(x, X_DICT | X_FOR | X_ZIGZAG | X_SEQUENCE, Nums { p, v: move codes }, mut tools)]
+    let vals = Texts { data: t.data, spans, nulls }
+    kids.push(if x.deep() { views_leaf(x, vals) } else { squeeze_text(x.under(X_DICT | X_RUNEND | X_RLE), utf8, vals, mut tools) })
+    Tree { enc: Enc.Dict, meta: dict_meta(n, p), kids: move kids }
+}
+
+/// The bytes one after the other, and where each text starts.
+priv fn varbin(x: At, t: Texts, mut tools: Tools) -> Tree {
+    let total = t.bytes()
+    let p = narrow(total)
+    let data: Vec<u8> = Vec.with_capacity(if x.trial { 0 } else { total })
+    let offs = Nums { p, v: Vec.with_capacity(t.spans.len() + 1) }
+    let at: u64 = 0
+    offs.v.push(0)
+    for i in 0..t.spans.len() {
+        if !x.trial { data.push_bytes(t.get(i)) }
+        at += span_len(t.spans[i])
+        offs.v.push(at)
+    }
+    let o = Tree { enc: Enc.VarBin, bufs: [if x.trial { Buf.sized(total, 1) } else { Buf.new(move data, 1) }] }
+    put_num(mut o.meta, 1, ptype_num(p))
+    o.kids.push(child(x, 0, offs, mut tools))
+    valid_kid(x, mut o.kids, t.nulls)
+    o
+}
+
+priv const FRAME_VALUES: u64 = 8192
+
+/// Frames of zstd of 8192 values each. `ends` says where each frame of `raw` ends.
+priv fn zstd_tree(x: At, raw: [u8], ends: [u64], valid: u64, nulls: [u8], mut tools: Tools) -> Tree {
+    let t = Tree { enc: Enc.Zstd }
+    let from: u64 = 0
+    for i in 0..ends.len() {
+        let out: Vec<u8> = []
+        let _ = std.compress.zstd.compress_with_scratch_into(raw[from..ends[i]], mut tools.zstd, mut out)
+        t.bufs.push(Buf.new(move out, 1))
+        let m: Vec<u8> = []
+        put_num(mut m, 1, ends[i] - from)
+        put_num(mut m, 2, std.num.min(FRAME_VALUES, valid - i * FRAME_VALUES))
+        put_bytes(mut t.meta, 2, m)
+        from = ends[i]
+    }
+    valid_kid(x, mut t.kids, nulls)
+    t
+}
+
+/// The numbers that are not null.
+priv fn valid_nums(n: Nums) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(n.v.len())
+    for i in 0..n.v.len() { if !n.is_null(i) { v.push(n.v[i]) } }
+    v
+}
+
+priv fn zstd_nums(x: At, n: Nums, mut tools: Tools) -> Tree {
+    let w = n.p.width()
+    let raw = if n.nulls.len() == 0 { narrowed(n.v, w) } else { narrowed(valid_nums(n), w) }
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        at = std.num.min(at + FRAME_VALUES * w, raw.len())
+        ends.push(at)
+    }
+    zstd_tree(x, raw, ends, raw.len() / w, n.nulls, mut tools)
+}
+
+priv fn zstd_text(x: At, t: Texts, mut tools: Tools) -> Tree {
+    let raw: Vec<u8> = Vec.with_capacity(t.bytes() + 4 * t.spans.len())
+    let ends: Vec<u64> = []
+    let k: u64 = 0
+    for i in 0..t.spans.len() {
+        if t.is_null(i) { continue }
+        raw.push_bytes(narrowed([span_len(t.spans[i])], 4))
+        raw.push_bytes(t.get(i))
+        k += 1
+        if k % FRAME_VALUES == 0 { ends.push(raw.len()) }
+    }
+    if k % FRAME_VALUES != 0 { ends.push(raw.len()) }
+    zstd_tree(x, raw, ends, k, t.nulls, mut tools)
+}
