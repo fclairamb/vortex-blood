@@ -1,0 +1,717 @@
+/// Compresses numbers: the encoders, and the choice between them. The rules are the ones of the
+/// Rust reference: every candidate is measured on a sample, and the smallest wins.
+namespace vortex
+
+/// Numbers to compress, 64 bits each: signed ones are extended, floats are their bits. The value
+/// of a null is 0, and `nulls` is empty when there is none.
+pub struct Nums { p: PType, v: Vec<u64>, nulls: Vec<u8> = [] }
+
+/// The ways to write an array, in the order that wins when two are as small.
+@derive(Copy, Eq)
+pub enum Scheme { Plain, FoR, ZigZag, BitPack, Alp, AlpRd, Sparse, Dict, RunEnd, Rle, Fsst, OnPair, VarBin, Pco, Zstd }
+
+/// Where an array is in the tree of what is being compressed. `skip` has a bit for each scheme
+/// that its parents rule out. A trial only measures: its buffers have a size and no bytes.
+@derive(Copy)
+pub struct At { depth: u64 = 0, trial: bool = false, skip: u64 = 0, compact: bool = false }
+
+priv const MAX_CASCADE: u64 = 3
+
+priv const X_FOR: u64 = 1
+priv const X_ZIGZAG: u64 = 2
+priv const X_SPARSE: u64 = 4
+priv const X_DICT: u64 = 8
+priv const X_RUNEND: u64 = 16
+priv const X_RLE: u64 = 32
+priv const X_SEQUENCE: u64 = 64
+
+pub fn At.under(x: At, skip: u64) -> At { At { depth: x.depth + 1, trial: x.trial, skip: x.skip | skip, compact: x.compact } }
+pub fn At.takes(x: At, bits: u64) -> bool { x.skip & bits == 0 }
+pub fn At.deep(x: At) -> bool { x.depth >= MAX_CASCADE }
+
+/// What a node costs besides its bytes, and a buffer besides its own.
+priv const NODE: u64 = 16
+priv const BUFFER: u64 = 8
+
+priv fn valid_cost(nulls: [u8], n: u64) -> u64 { if nulls.len() == 0 { 0 } else { NODE + BUFFER + (n + 7) / 8 } }
+
+pub fn Nums.cost(n: Nums) -> u64 { NODE + BUFFER + n.v.len() * n.p.width() + valid_cost(n.nulls, n.v.len()) }
+
+@inline
+pub fn Nums.is_null(n: Nums, i: u64) -> bool { n.nulls.len() > 0 && n.nulls[i] != 0 }
+
+pub fn Nums.valid(n: Nums) -> u64 { n.v.len() - count_ones(n.nulls) }
+
+/// The numbers of `w` bytes in `b`.
+@overflow(wrap)
+priv fn extend(b: [u8], p: PType) -> Vec<u64> {
+    let n = b.len() / p.width()
+    let out: Vec<u64> = Vec.filled(n, 0)
+    match p {
+        .U8 => { for i in 0..n { out[i] = b[i].to_u64() } },
+        .I8 => { for i in 0..n { out[i] = b[i].to_i8().to_i64().to_u64() } },
+        .U16 | .F16 => { for i in 0..n { out[i] = std.bytes.load_u16_le(b, i * 2).to_u64() } },
+        .I16 => { for i in 0..n { out[i] = std.bytes.load_u16_le(b, i * 2).to_i16().to_i64().to_u64() } },
+        .U32 | .F32 => { for i in 0..n { out[i] = std.bytes.load_u32_le(b, i * 4).to_u64() } },
+        .I32 => { for i in 0..n { out[i] = std.bytes.load_i32_le(b, i * 4).to_i64().to_u64() } },
+        _ => { for i in 0..n { out[i] = std.bytes.load_u64_le(b, i * 8) } },
+    }
+    out
+}
+
+/// A plain array. A trial does not write it.
+priv fn leaf(x: At, n: Nums) -> Tree {
+    let w = n.p.width()
+    let t = Tree { enc: Enc.Primitive }
+    if x.trial { t.bufs.push(Buf.sized(n.v.len() * w, w)) } else { t.bufs.push(Buf.new(narrowed(n.v, w), w)) }
+    valid_kid(x, mut t.kids, n.nulls)
+    t
+}
+
+priv fn valid_kid(x: At, mut kids: Vec<Tree>, nulls: [u8]) {
+    if x.trial && nulls.len() > 0 { kids.push(Tree { enc: Enc.Bool, bufs: [Buf.sized((nulls.len() + 7) / 8, 1)] }) } else { put_valid(mut kids, nulls) }
+}
+
+/// A child, compressed when it is not too deep.
+priv fn child(x: At, skip: u64, n: Nums, mut tools: Tools) -> Tree { if x.deep() { leaf(x, n) } else { squeeze(x.under(skip), n, mut tools) } }
+
+/// What the candidates depend on.
+@derive(Copy)
+pub struct Facts {
+    min: u64 = 0,
+    max: u64 = 0,
+    valid: u64 = 0,
+    /// Equal rows that follow each other are four or more, on average.
+    long: bool = false,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ordered(x: u64, signed: bool) -> u64 { if signed { x ^ (1u64 << 63) } else { x } }
+
+@inline(always)
+@overflow(wrap)
+priv fn range_of(v: [u64], signed: bool) -> (u64, u64) {
+    let lo = ordered(v[0], signed)
+    let hi = lo
+    for y in v {
+        let k = ordered(y, signed)
+        lo = if k < lo { k } else { lo }
+        hi = if k > hi { k } else { hi }
+    }
+    (ordered(lo, signed), ordered(hi, signed))
+}
+
+@overflow(wrap)
+priv fn facts(n: Nums) -> Facts {
+    let v: [u64] = n.v
+    let f = Facts { valid: v.len() }
+    let runs: u64 = 1
+    if n.nulls.len() == 0 {
+        let r = if n.p.signed() { range_of(v, true) } else { range_of(v, false) }
+        f.min = r.0
+        f.max = r.1
+        for i in 1..v.len() { runs += if v[i] != v[i - 1] { 1 } else { 0 } }
+    } else {
+        let signed = n.p.signed()
+        let lo: u64 = 0xffff_ffff_ffff_ffff
+        let hi: u64 = 0
+        let nulls: [u8] = n.nulls
+        for i in 0..v.len() {
+            // The value of a null is 0, so two nulls are equal, and a null and a 0 are not.
+            if i > 0 && (v[i] != v[i - 1] || nulls[i] != nulls[i - 1]) { runs += 1 }
+            if nulls[i] != 0 {
+                f.valid -= 1
+                continue
+            }
+            let k = ordered(v[i], signed)
+            lo = std.num.min(lo, k)
+            hi = std.num.max(hi, k)
+        }
+        if f.valid > 0 {
+            f.min = ordered(lo, signed)
+            f.max = ordered(hi, signed)
+        }
+    }
+    f.long = f.valid > 0 && v.len() >= 4 * runs
+    f
+}
+
+@inline
+priv fn bit_len(x: u64) -> u64 { 64 - std.u64.leading_zeros(x) }
+
+/// The values with a number each, in the order they came.
+pub struct Index { keys: Vec<u64> = Vec.filled(1024, 0), codes: Vec<u32> = Vec.filled(1024, 0), size: u64 = 1024, n: u64 = 0 }
+
+pub fn Index.reset(mut t: Index) {
+    t.size = 1024
+    t.n = 0
+    std.slice.fill(mut t.codes[0..1024], 0)
+}
+
+/// The slot where `key` is, or the free one where it goes.
+@inline(always)
+@overflow(wrap)
+pub fn Index.slot(t: Index, key: u64) -> u64 {
+    let m = t.size - 1
+    let i = (key * 0x9e37_79b9_7f4a_7c15) >> (64 - std.u64.trailing_zeros(t.size))
+    while t.codes[i] != 0 && t.keys[i] != key { i = (i + 1) & m }
+    i
+}
+
+/// The number of `key`. A new one has the number `n` had.
+@inline
+pub fn Index.code(mut t: Index, key: u64) -> u64 {
+    let i = t.slot(key)
+    let c = t.codes[i]
+    if c != 0 { return c.to_u64() - 1 }
+    t.keys[i] = key
+    t.n += 1
+    t.codes[i] = t.n.to_u32()
+    if 2 * t.n > t.size { t.grow() }
+    t.n - 1
+}
+
+pub fn Index.grow(mut t: Index) {
+    let keys = std.mem.replace(mut t.keys, Vec.filled(t.size * 2, 0))
+    let codes = std.mem.replace(mut t.codes, Vec.filled(t.size * 2, 0))
+    let old = t.size
+    t.size = old * 2
+    for i in 0..old {
+        if codes[i] == 0 { continue }
+        let k = t.slot(keys[i])
+        t.keys[k] = keys[i]
+        t.codes[k] = codes[i]
+    }
+}
+
+/// How many distinct values there are, and the rows of the most frequent one.
+priv fn spread_of(n: Nums, mut t: Index) -> (u64, u64) {
+    t.reset()
+    let count: Vec<u64> = []
+    let top: u64 = 0
+    for i in 0..n.v.len() {
+        if n.is_null(i) { continue }
+        let c = t.code(n.v[i])
+        if c == count.len() { count.push(0) }
+        count[c] += 1
+        top = std.num.max(top, count[c])
+    }
+    (t.n, top)
+}
+
+priv fn push_words(mut to: Vec<u64>, v: [u64]) { for y in v { to.push(y) } }
+
+/// Puts `y` at place `at`, before what is there.
+priv fn insert(mut to: Vec<u64>, at: u64, y: u64) {
+    to.push(y)
+    let i = to.len() - 1
+    while i > at {
+        to.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// The rows a sample takes: runs of 64, one in each part of the array, or everything when the
+/// array is small.
+@overflow(wrap)
+priv fn sample_runs(n: u64) -> Vec<(u64, u64)> {
+    let count = std.num.max((n / 6400 + 15) / 16 * 16, 16)
+    if count * 64 >= n { return [(0, n)] }
+    let out: Vec<(u64, u64)> = Vec.with_capacity(count)
+    let seed: u64 = 1_234_567_890
+    let short = n / count
+    let long = n % count
+    let start: u64 = 0
+    for i in 0..count {
+        let size = short + (if i < long { 1 } else { 0 })
+        out.push((start + splitmix(mut seed) % (size - 63), 64))
+        start += size
+    }
+    out
+}
+
+/// The splitmix64 generator.
+@overflow(wrap)
+priv fn splitmix(mut seed: u64) -> u64 {
+    seed += 0x9e37_79b9_7f4a_7c15
+    let z = seed
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// Compresses numbers: the smallest array, which is the plain one when nothing is smaller.
+priv fn squeeze(x: At, n: Nums, mut tools: Tools) -> Tree {
+    let rows = n.v.len()
+    if rows == 0 { return leaf(x, n) }
+    let plain = n.cost()
+    if !n.p.float() && x.takes(X_SEQUENCE) {
+        if sequence(n) is .Some(t) { if t.cost() < plain { return t } }
+    }
+    if constant(x, n) is .Some(t) { if t.cost() < plain { return t } }
+    let f = facts(n)
+    let list = candidates(x, n, f)
+    if list.len() == 0 { return leaf(x, n) }
+    let runs = sample_runs(rows)
+    if x.trial || runs.len() == 1 {
+        // The array is its own sample.
+        let y = x
+        y.trial = true
+        let (best, cost) = smallest(y, n, f, list, mut tools)
+        if best == Scheme.Plain || cost >= plain { return leaf(x, n) }
+        return apply(x, best, n, f, mut tools) ?? leaf(x, n)
+    }
+    let best = {
+        let s = Nums { p: n.p, v: Vec.with_capacity(runs.len() * 64) }
+        for r in runs {
+            push_words(mut s.v, n.v[r.0..r.0 + r.1])
+            if n.nulls.len() > 0 { s.nulls.push_bytes(n.nulls[r.0..r.0 + r.1]) }
+        }
+        if count_ones(s.nulls) == 0 { s.nulls = [] }
+        let y = x
+        y.trial = true
+        smallest(y, s, facts(s), list, mut tools).0
+    }
+    if best == Scheme.Plain { return leaf(x, n) }
+    match apply(x, best, n, f, mut tools) {
+        .Some(t) => if t.cost() < plain { t } else { leaf(x, n) },
+        .None => leaf(x, n),
+    }
+}
+
+/// The best of the candidates, all built on `n`, and its cost.
+priv fn smallest(x: At, n: Nums, f: Facts, list: [Scheme], mut tools: Tools) -> (Scheme, u64) {
+    let best = Scheme.Plain
+    let cost = n.cost()
+    let spread = (0u64, 0u64)
+    for s in list {
+        if s == Scheme.Dict || s == Scheme.Sparse {
+            if f.valid == 0 { continue }
+            if spread.0 == 0 { spread = spread_of(n, mut tools.index) }
+            if s == Scheme.Dict && 2 * spread.0 > f.valid { continue }
+            if s == Scheme.Sparse && 10 * (n.v.len() - f.valid) <= 9 * n.v.len() && (10 * spread.1 < 9 * f.valid || spread.1 == f.valid) { continue }
+        }
+        if apply(x, s, n, f, mut tools) is .Some(t) {
+            let k = t.cost()
+            if k < cost {
+                best = s
+                cost = k
+            }
+        }
+    }
+    (best, cost)
+}
+
+@overflow(wrap)
+priv fn candidates(x: At, n: Nums, f: Facts) -> Vec<Scheme> {
+    let out: Vec<Scheme> = []
+    let width = n.p.width() * 8
+    if n.p.float() {
+        if n.p != PType.F16 && f.valid > 0 {
+            if !x.deep() { out.push(Scheme.Alp) }
+            out.push(Scheme.AlpRd)
+        }
+    } else if f.valid > 0 {
+        let negative = n.p.signed() && f.min >> 63 == 1
+        let pack = bit_len(f.max)
+        if !x.deep() {
+            if x.takes(X_FOR) && f.min != 0 && (negative || bit_len(f.max - f.min) < pack) { out.push(Scheme.FoR) }
+            if x.takes(X_ZIGZAG) && negative { out.push(Scheme.ZigZag) }
+        }
+        if !negative && pack < width { out.push(Scheme.BitPack) }
+    }
+    let mostly_null = 10 * (n.v.len() - f.valid) > 9 * n.v.len()
+    if x.takes(X_SPARSE) && f.valid > 0 && (mostly_null || !n.p.float()) { out.push(Scheme.Sparse) }
+    if !x.deep() && f.valid > 0 {
+        if x.takes(X_DICT) { out.push(Scheme.Dict) }
+        if f.long && !n.p.float() && x.takes(X_RUNEND) { out.push(Scheme.RunEnd) }
+        if f.long && x.takes(X_RLE) { out.push(Scheme.Rle) }
+    }
+    if x.compact {
+        if f.valid > 0 && width > 8 { out.push(Scheme.Pco) }
+        out.push(Scheme.Zstd)
+    }
+    out
+}
+
+/// The array of a scheme, or nothing when it cannot hold the values.
+priv fn apply(x: At, s: Scheme, n: Nums, f: Facts, mut tools: Tools) -> Option<Tree> {
+    match s {
+        .FoR => .Some(frame(x, n, f.min)),
+        .ZigZag => .Some(zigzag(x, n, mut tools)),
+        .BitPack => bitpack(x, n),
+        .Sparse => sparse(x, n, f, mut tools),
+        .Dict => .Some(dict_nums(x, n, mut tools)),
+        .RunEnd => .Some(run_end(x, n, mut tools)),
+        .Rle => .Some(rle(x, n, mut tools)),
+        .Alp => .Some(alp(x, n, mut tools)),
+        .AlpRd => .Some(alp_rd(x, n)),
+        .Pco => .Some(pco_tree(x, n, mut tools)),
+        .Zstd => .Some(zstd_nums(x, n, mut tools)),
+        _ => .None,
+    }
+}
+
+/// First value, then the same step from each row to the next.
+@overflow(wrap)
+priv fn sequence(n: Nums) -> Option<Tree> {
+    let rows = n.v.len()
+    if n.nulls.len() > 0 { return .None }
+    let step: u64 = if rows > 1 { n.v[1] - n.v[0] } else { 0 }
+    if rows > 1 {
+        if step == 0 { return .None }
+        for i in 1..rows { if n.v[i] - n.v[i - 1] != step { return .None } }
+        // The step is signed: a sequence that goes past half of the range is left out.
+        let first = ordered(n.v[0], n.p.signed())
+        let last = ordered(n.v[rows - 1], n.p.signed())
+        if (step >> 63 == 0) != (last > first) { return .None }
+        let far = if last > first { last - first } else { first - last }
+        if far >> 63 == 1 { return .None }
+    }
+    let t = Tree { enc: Enc.Sequence }
+    put_bytes(mut t.meta, 1, scalar_of(n.p, n.v[0]))
+    put_bytes(mut t.meta, 2, scalar_of(PType.I64, step))
+    .Some(t)
+}
+
+/// One value for every row that is not null.
+priv fn constant(x: At, n: Nums) -> Option<Tree> {
+    let rows = n.v.len()
+    if n.nulls.len() == 0 {
+        let first = n.v[0]
+        for y in n.v { if y != first { return .None } }
+        return .Some(Tree { enc: Enc.Constant, bufs: [Buf.new(scalar_of(n.p, first), 1)] })
+    }
+    let at: u64 = 0
+    while at < rows && n.nulls[at] != 0 { at += 1 }
+    if at == rows { return .Some(null_tree()) }
+    for i in at..rows { if n.nulls[i] == 0 && n.v[i] != n.v[at] { return .None } }
+    let t = Tree { enc: Enc.Masked, kids: [Tree { enc: Enc.Constant, bufs: [Buf.new(scalar_of(n.p, n.v[at]), 1)] }] }
+    valid_kid(x, mut t.kids, n.nulls)
+    .Some(t)
+}
+
+priv fn null_tree() -> Tree { Tree { enc: Enc.Constant, bufs: [Buf.new(scalar_null(), 1)] } }
+
+/// The numbers less the smallest one, packed.
+@overflow(wrap)
+priv fn frame(x: At, n: Nums, min: u64) -> Tree {
+    let mask = low_mask(n.p.width() * 8)
+    let k = Nums { p: n.p, v: Vec.filled(n.v.len(), 0), nulls: n.nulls.clone() }
+    if n.nulls.len() == 0 {
+        for i in 0..n.v.len() { k.v[i] = (n.v[i] - min) & mask }
+    } else {
+        for i in 0..n.v.len() { k.v[i] = if n.nulls[i] != 0 { 0 } else { (n.v[i] - min) & mask } }
+    }
+    let t = Tree { enc: Enc.FoR, meta: scalar_of(n.p, min) }
+    let packed = bitpack(x, k)
+    match move packed {
+        .Some(b) if b.cost() < k.cost() => t.kids.push(move b),
+        _ => t.kids.push(leaf(x, k)),
+    }
+    t
+}
+
+@overflow(wrap)
+priv fn zigzag(x: At, n: Nums, mut tools: Tools) -> Tree {
+    let p: PType = match n.p { .I8 => .U8, .I16 => .U16, .I32 => .U32, _ => .U64 }
+    let mask = low_mask(p.width() * 8)
+    let k = Nums { p, v: Vec.filled(n.v.len(), 0), nulls: n.nulls.clone() }
+    for i in 0..n.v.len() {
+        let y = n.v[i]
+        k.v[i] = ((y << 1) ^ (0 - (y >> 63))) & mask
+    }
+    Tree { enc: Enc.ZigZag, kids: [child(x, X_ZIGZAG | X_DICT | X_RUNEND | X_SPARSE, k, mut tools)] }
+}
+
+/// Packs one block of 1024 values, `w` of the `bits` bits of each: the inverse of `unpack_block`.
+/// The bytes it writes to are zeros.
+@inline(always)
+@overflow(wrap)
+priv fn pack_block(mut out: [u8], o: u64, src: [u8], w: u64, bits: u64) {
+    let ones = lanes_of(bits)
+    let size = bits / 8
+    let m = std.simd.u64x8.splat(ones * low_mask(w))
+    let word: u64 = 0
+    let shift: u64 = 0
+    for row in 0..bits {
+        let s = (FL_ORDER[row >> 3] * 16 + (row & 7) * 128) * size
+        let p = o + word * ROW
+        let a = std.simd.u64x8.load(src, s) & m
+        let b = std.simd.u64x8.load(src, s + 64) & m
+        let up = std.simd.u64x8.splat(shift)
+        let end = shift + w
+        if end <= bits {
+            std.simd.u64x8.store(std.simd.u64x8.load(out, p) | (a << up), mut out, p)
+            std.simd.u64x8.store(std.simd.u64x8.load(out, p + 64) | (b << up), mut out, p + 64)
+        } else {
+            let low = std.simd.u64x8.splat(ones * low_mask(bits - shift))
+            let down = std.simd.u64x8.splat(bits - shift)
+            let high = std.simd.u64x8.splat(ones * low_mask(end - bits))
+            std.simd.u64x8.store(std.simd.u64x8.load(out, p) | ((a & low) << up), mut out, p)
+            std.simd.u64x8.store(std.simd.u64x8.load(out, p + 64) | ((b & low) << up), mut out, p + 64)
+            std.simd.u64x8.store((a >> down) & high, mut out, p + ROW)
+            std.simd.u64x8.store((b >> down) & high, mut out, p + ROW + 64)
+        }
+        shift = end
+        if shift >= bits {
+            shift -= bits
+            word += 1
+        }
+    }
+}
+
+/// Packs values in blocks of 1024. The last block is filled with zeros.
+priv fn pack_all(v: [u64], w: u64, bits: u64) -> Vec<u8> {
+    let blocks = (v.len() + BLOCK - 1) / BLOCK
+    let out = Vec.zeroed_u8(blocks * ROW * w)
+    if w == 0 { return out }
+    let tmp = Vec.zeroed_u8(BLOCK * bits / 8)
+    for b in 0..blocks {
+        let k = std.num.min(BLOCK, v.len() - b * BLOCK)
+        if k < BLOCK { std.slice.fill(mut tmp[0..tmp.len()], 0) }
+        narrow_into(mut tmp, v[b * BLOCK..b * BLOCK + k], bits / 8)
+        let o = b * ROW * w
+        match bits {
+            8 => pack_block(mut out, o, tmp, w, 8),
+            16 => pack_block(mut out, o, tmp, w, 16),
+            32 => pack_block(mut out, o, tmp, w, 32),
+            _ => pack_block(mut out, o, tmp, w, 64),
+        }
+    }
+    out
+}
+
+/// The numbers of values by their bits: value `k` is how many have `k` bits. A null has none.
+@overflow(wrap)
+priv fn histogram(n: Nums, bits: u64) -> [u64; 65] {
+    let h: [u64; 65] = [0; 65]
+    let g: [u64; 65] = [0; 65]
+    let v: [u64] = n.v
+    let pairs = v.len() / 2
+    for i in 0..pairs {
+        let a = bit_len(v[2 * i])
+        let b = bit_len(v[2 * i + 1])
+        h[a] += 1
+        g[b] += 1
+    }
+    if v.len() & 1 == 1 { h[bit_len(v[v.len() - 1])] += 1 }
+    for i in 0..65 { h[i] += g[i] }
+    // A negative number is extended to 64 bits.
+    for i in bits + 1..65 { h[bits] += h[i] }
+    h
+}
+
+/// Packs the values in the width that makes the array the smallest. The ones that need more bits
+/// are kept apart, as patches.
+priv fn bitpack(x: At, n: Nums) -> Option<Tree> {
+    let bits = n.p.width() * 8
+    let rows = n.v.len()
+    let h = histogram(n, bits)
+    let patch = n.p.width() + 4
+    let width: u64 = 0
+    let best = rows * patch
+    let packed: u64 = 0
+    let kept: u64 = 0
+    for w in 0..bits + 1 {
+        packed += h[w]
+        let cost = (w * rows + 7) / 8 + (rows - packed) * patch
+        if cost < best {
+            best = cost
+            width = w
+            kept = packed
+        }
+    }
+    if width == 0 { kept = h[0] }
+    if width == bits || (n.p.signed() && h[bits] > 0) { return .None }
+    .Some(pack_tree_of(x, n, width, rows - kept))
+}
+
+/// The packed array of `width` bits, with `count` values that need more.
+priv fn pack_tree_of(x: At, n: Nums, width: u64, count: u64) -> Tree {
+    let bits = n.p.width() * 8
+    let rows = n.v.len()
+    let blocks = (rows + BLOCK - 1) / BLOCK
+    let t = Tree { enc: Enc.BitPacked }
+    put_num(mut t.meta, 1, width)
+    if x.trial { t.bufs.push(Buf.sized(blocks * ROW * width, bits / 8)) } else { t.bufs.push(Buf.new(pack_all(n.v, width, bits), bits / 8)) }
+    if count > 0 {
+        let p = narrow(rows + 1)
+        put_bytes(mut t.meta, 3, patch_meta(count, p, blocks))
+        let idx: Vec<u64> = Vec.with_capacity(count)
+        let vals: Vec<u64> = Vec.with_capacity(count)
+        let offs: Vec<u64> = Vec.with_capacity(blocks)
+        for i in 0..rows {
+            if i % BLOCK == 0 { offs.push(idx.len()) }
+            if bit_len(n.v[i]) > width {
+                idx.push(i)
+                vals.push(n.v[i])
+            }
+        }
+        t.kids.push(leaf(x, Nums { p, v: move idx }))
+        t.kids.push(leaf(x, Nums { p: n.p, v: move vals }))
+        t.kids.push(leaf(x, Nums { p: PType.U64, v: move offs }))
+    }
+    valid_kid(x, mut t.kids, n.nulls)
+    t
+}
+
+/// The message of patches: `count` of them, at rows of type `p`, with where each block starts.
+priv fn patch_meta(count: u64, p: PType, blocks: u64) -> Vec<u8> {
+    let m: Vec<u8> = []
+    put_field(mut m, 1, count)
+    put_num(mut m, 3, ptype_num(p))
+    put_field(mut m, 4, blocks)
+    put_field(mut m, 5, 3)
+    put_field(mut m, 6, 0)
+    m
+}
+
+/// The distinct values, and the number of the value of each row. A null is a value.
+priv fn dict_nums(x: At, n: Nums, mut tools: Tools) -> Tree {
+    let vals = Nums { p: n.p, v: [] }
+    let codes: Vec<u64> = Vec.filled(n.v.len(), 0)
+    let null: u64 = NO_ROW
+    let prev: u64 = 0
+    let code: u64 = NO_ROW
+    tools.index.reset()
+    for i in 0..n.v.len() {
+        if n.is_null(i) {
+            if null == NO_ROW {
+                null = vals.v.len()
+                vals.v.push(0)
+            }
+            codes[i] = null
+            continue
+        }
+        let y = n.v[i]
+        if y != prev || code == NO_ROW {
+            code = tools.index.code(y)
+            // The values after the null are one further.
+            if null != NO_ROW && code >= null { code += 1 }
+            if code == vals.v.len() { vals.v.push(y) }
+            prev = y
+        }
+        codes[i] = code
+    }
+    if null != NO_ROW {
+        vals.nulls = Vec.filled(vals.v.len(), 0)
+        vals.nulls[null] = 1
+    }
+    let p = narrow(vals.v.len() - 1)
+    Tree {
+        enc: Enc.Dict,
+        meta: dict_meta(vals.v.len(), p),
+        kids: [
+            child(x, X_DICT | X_FOR | X_ZIGZAG | X_SEQUENCE, Nums { p, v: move codes }, mut tools),
+            child(x, X_DICT | X_RUNEND | X_RLE, vals, mut tools),
+        ],
+    }
+}
+
+/// Codes without nulls, and values that are all used.
+priv fn dict_meta(values: u64, p: PType) -> Vec<u8> {
+    let m: Vec<u8> = []
+    put_num(mut m, 1, values)
+    put_num(mut m, 2, ptype_num(p))
+    put_field(mut m, 3, 0)
+    put_field(mut m, 4, 1)
+    m
+}
+
+/// The end of each run of equal rows, and its value.
+priv fn run_end(x: At, n: Nums, mut tools: Tools) -> Tree {
+    let rows = n.v.len()
+    let ends = Nums { p: narrow(rows), v: [] }
+    let vals = Nums { p: n.p, v: [] }
+    for i in 0..rows {
+        if i + 1 < rows && n.v[i] == n.v[i + 1] && n.is_null(i) == n.is_null(i + 1) { continue }
+        ends.v.push(i + 1)
+        vals.v.push(n.v[i])
+        if n.nulls.len() > 0 { vals.nulls.push(n.nulls[i]) }
+    }
+    let t = Tree { enc: Enc.RunEnd }
+    put_num(mut t.meta, 1, ptype_num(ends.p))
+    put_num(mut t.meta, 2, ends.v.len())
+    t.kids.push(child(x, X_RUNEND | X_DICT | X_RLE | X_SPARSE, ends, mut tools))
+    t.kids.push(child(x, X_RUNEND, vals, mut tools))
+    t
+}
+
+/// The values of the runs of each block of 1024 rows, and which run of its block each row is in.
+priv fn rle(x: At, n: Nums, mut tools: Tools) -> Tree {
+    let rows = n.v.len()
+    let blocks = (rows + BLOCK - 1) / BLOCK
+    let vals = Nums { p: n.p, v: [] }
+    let idx = Nums { p: PType.U16, v: Vec.filled(blocks * BLOCK, 0), nulls: n.nulls.clone() }
+    while idx.nulls.len() > 0 && idx.nulls.len() < blocks * BLOCK { idx.nulls.push(0) }
+    let offs = Nums { p: PType.U64, v: [] }
+    for b in 0..blocks {
+        offs.v.push(vals.v.len())
+        let first = vals.v.len()
+        let prev: u64 = 0
+        for i in b * BLOCK..(b + 1) * BLOCK {
+            // A null has the value before it, and so has the end of the last block.
+            let y = if i >= rows || n.is_null(i) { prev } else { n.v[i] }
+            if i == b * BLOCK || y != prev { vals.v.push(y) }
+            prev = y
+            idx.v[i] = if i < rows && n.is_null(i) { 0 } else { vals.v.len() - 1 - first }
+        }
+    }
+    let t = Tree { enc: Enc.Rle }
+    put_num(mut t.meta, 1, vals.v.len())
+    put_num(mut t.meta, 2, blocks * BLOCK)
+    put_field(mut t.meta, 3, 1)
+    put_num(mut t.meta, 4, blocks)
+    put_field(mut t.meta, 5, 3)
+    t.kids.push(child(x, X_RLE, vals, mut tools))
+    t.kids.push(child(x, X_RLE | X_DICT | X_SPARSE, idx, mut tools))
+    t.kids.push(child(x, X_RLE | X_DICT | X_SPARSE, offs, mut tools))
+    t
+}
+
+/// The most frequent value, or null when almost everything is, and the rows that differ.
+priv fn sparse(x: At, n: Nums, f: Facts, mut tools: Tools) -> Option<Tree> {
+    let rows = n.v.len()
+    if f.valid == 0 { return .None }
+    let none = 10 * (rows - f.valid) > 9 * rows
+    let fill: u64 = 0
+    if !none {
+        tools.index.reset()
+        let count: Vec<u64> = []
+        let top: u64 = 0
+        for i in 0..rows {
+            if n.is_null(i) { continue }
+            let c = tools.index.code(n.v[i])
+            if c == count.len() { count.push(0) }
+            count[c] += 1
+            if count[c] > top {
+                top = count[c]
+                fill = n.v[i]
+            }
+        }
+    }
+    let p = if none { PType.U32 } else { PType.U64 }
+    let idx = Nums { p, v: [] }
+    let vals = Nums { p: n.p, v: [] }
+    for i in 0..rows {
+        let null = n.is_null(i)
+        if if none { null } else { !null && n.v[i] == fill } { continue }
+        idx.v.push(i)
+        vals.v.push(n.v[i])
+        vals.nulls.push(if null { 1 } else { 0 })
+    }
+    if idx.v.len() == 0 { return .None }
+    let nulls = std.mem.replace(mut vals.nulls, [])
+    let t = Tree { enc: Enc.Sparse, bufs: [Buf.new(if none { scalar_null() } else { scalar_of(n.p, fill) }, 1)] }
+    let m: Vec<u8> = []
+    put_field(mut m, 1, idx.v.len())
+    put_num(mut m, 3, ptype_num(p))
+    put_bytes(mut t.meta, 1, m)
+    let values = leaf(x, vals)
+    if count_ones(nulls) > 0 { values.kids.push(Tree { enc: Enc.Bool, bufs: [Buf.new(pack_bits(nulls, 1), 1)] }) }
+    t.kids.push(leaf(x, idx))
+    t.kids.push(move values)
+    .Some(t)
+}

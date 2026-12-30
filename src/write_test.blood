@@ -22,18 +22,29 @@ priv fn round_trip(path: str, level: Level) -> str needs { std.sys.Fs, std.tasks
     }
 }
 
-test "every fixture is the same once written without compression" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let paths: Vec<str> = []
-        fixtures("testdata/fixtures", mut paths)?
-        let failed: u64 = 0
-        for p in paths {
-            let e = round_trip(p, Level.None)?
-            if e != "" {
-                dbg("$p: $e")
-                failed += 1
-            }
+/// Writes every fixture again, and gives how many do not come back the same.
+priv fn failures(level: Level) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    fixtures("testdata/fixtures", mut paths)?
+    let failed: u64 = 0
+    for p in paths {
+        let e = round_trip(p, level)?
+        if e != "" {
+            dbg("$p: $e")
+            failed += 1
         }
-        assert failed == 0
     }
+    failed
+}
+
+test "every fixture is the same once written without compression" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert failures(Level.None)? == 0 }
+}
+
+test "every fixture is the same once compressed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert failures(Level.Default)? == 0 }
+}
+
+test "every fixture is the same once made compact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert failures(Level.Compact)? == 0 }
 }

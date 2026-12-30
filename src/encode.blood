@@ -124,7 +124,15 @@ pub fn Col.add(mut c: Col, t: DType, a: Arr, env: Env, lo: u64, n: u64) fails { 
 }
 
 /// A buffer of a file, and what it must be aligned to.
-pub struct Buf { data: Vec<u8>, align: u64 }
+pub struct Buf { data: Vec<u8>, align: u64, size: u64 }
+
+pub fn Buf.new(move data: Vec<u8>, align: u64) -> Buf {
+    let size = data.len()
+    Buf { data: move data, align, size }
+}
+
+/// A buffer that is only measured.
+pub fn Buf.sized(size: u64, align: u64) -> Buf { Buf { data: [], align, size } }
 
 /// A node of the tree of encodings of an array.
 pub struct Tree { enc: Enc, meta: Vec<u8> = [], bufs: Vec<Buf> = [], kids: Vec<Tree> = [] }
@@ -132,7 +140,7 @@ pub struct Tree { enc: Enc, meta: Vec<u8> = [], bufs: Vec<Buf> = [], kids: Vec<T
 /// The bytes it takes, about: this is what encodings are compared by.
 pub fn Tree.cost(t: Tree) -> u64 {
     let n = 16 + t.meta.len()
-    for b in t.bufs { n += 8 + b.data.len() }
+    for b in t.bufs { n += 8 + b.size }
     for k in t.kids { n += k.cost() }
     n
 }
@@ -193,14 +201,14 @@ priv fn all_of(b: [u8]) -> bool { b.len() > 0 && count_ones(b) == b.len() }
 priv fn put_valid(mut kids: Vec<Tree>, nulls: [u8]) {
     if nulls.len() == 0 || count_ones(nulls) == 0 { return }
     if all_of(nulls) {
-        kids.push(Tree { enc: Enc.Constant, bufs: [Buf { data: [0x10, 0], align: 1 }] })
+        kids.push(Tree { enc: Enc.Constant, bufs: [Buf.new([0x10, 0], 1)] })
         return
     }
-    kids.push(Tree { enc: Enc.Bool, bufs: [Buf { data: pack_bits(nulls, 1), align: 1 }] })
+    kids.push(Tree { enc: Enc.Bool, bufs: [Buf.new(pack_bits(nulls, 1), 1)] })
 }
 
 priv fn prim_tree(move data: Vec<u8>, w: u64, nulls: [u8]) -> Tree {
-    let t = Tree { enc: Enc.Primitive, bufs: [Buf { data: move data, align: w }] }
+    let t = Tree { enc: Enc.Primitive, bufs: [Buf.new(move data, w)] }
     put_valid(mut t.kids, nulls)
     t
 }
@@ -216,22 +224,29 @@ priv fn ptype_num(p: PType) -> u64 {
 @overflow(wrap)
 priv fn narrowed(v: [u64], w: u64) -> Vec<u8> {
     let out = Vec.zeroed_u8(v.len() * w)
+    narrow_into(mut out, v, w)
+    out
+}
+
+@overflow(wrap)
+priv fn narrow_into(mut out: [u8], v: [u64], w: u64) {
     match w {
         1 => { for i in 0..v.len() { out[i] = v[i].to_u8() } },
         2 => { for i in 0..v.len() { std.bytes.store_u16_le_slice(mut out, i * 2, v[i].to_u16()) } },
         4 => { for i in 0..v.len() { std.bytes.store_u32_le_slice(mut out, i * 4, v[i].to_u32()) } },
         _ => { for i in 0..v.len() { std.bytes.store_u64_le_slice(mut out, i * 8, v[i]) } },
     }
-    out
 }
 
 priv const VIEW_INLINE: u64 = 12
 
-/// The bytes of one buffer of texts: an offset has 32 bits, but the reference takes 31.
-priv fn views_tree(c: Col) -> Tree {
-    let views = Vec.zeroed_u8(c.n * 16)
+/// A plain array of texts. The long ones are in buffers of 1 GiB at most: an offset has 31 bits.
+priv fn views_tree(c: Texts) -> Tree {
+    let n = c.spans.len()
+    let views = Vec.zeroed_u8(n * 16)
     let long: Vec<u8> = []
-    for i in 0..c.n {
+    let t = Tree { enc: Enc.VarBinView }
+    for i in 0..n {
         let s = c.spans[i]
         let len = span_len(s)
         let from = span_start(s)
@@ -241,12 +256,13 @@ priv fn views_tree(c: Col) -> Tree {
             continue
         }
         for k in 0..4 { views[i * 16 + 4 + k] = c.data[from + k] }
+        if long.len() > 0 && long.len() + len > 1 << 30 { t.bufs.push(Buf.new(std.mem.replace(mut long, []), 1)) }
+        std.bytes.store_u32_le_slice(mut views, i * 16 + 8, t.bufs.len().to_u32())
         std.bytes.store_u32_le_slice(mut views, i * 16 + 12, long.len().to_u32())
         long.push_bytes(c.data[from..from + len])
     }
-    let t = Tree { enc: Enc.VarBinView }
-    if long.len() > 0 { t.bufs.push(Buf { data: move long, align: 1 }) }
-    t.bufs.push(Buf { data: move views, align: 16 })
+    if long.len() > 0 { t.bufs.push(Buf.new(move long, 1)) }
+    t.bufs.push(Buf.new(move views, 16))
     put_valid(mut t.kids, c.nulls)
     t
 }
@@ -259,10 +275,13 @@ priv fn encode(t: DType, move c: Col, level: Level, mut w: Tools) -> Tree fails 
         .Bool => encode_bools(c, level),
         .Prim => {
             if level == Level.None { return prim_tree(std.mem.replace(mut c.data, []), c.w, c.nulls) }
-            encode_nums(t.ptype, c, level, mut w)
+            squeeze(top(level), c.nums(t.ptype), mut w)
         },
         .Decimal => encode_decimal(move c, level, mut w),
-        .Utf8 | .Binary => if level == Level.None { views_tree(c) } else { encode_text(t.kind == Kind.Utf8, c, level, mut w) },
+        .Utf8 | .Binary => {
+            let v = Texts { data: c.data, spans: c.spans, nulls: c.nulls }
+            if level == Level.None { views_tree(v) } else { squeeze_text(top(level), t.kind == Kind.Utf8, v, mut w) }
+        },
         .Extension => {
             let s = std.mem.replace(mut c.kids[0], Col {})
             if level != Level.None && t.id == "vortex.timestamp" && s.w == 8 { return encode_time(t, move s, level, mut w)? }
@@ -317,24 +336,111 @@ priv fn encode(t: DType, move c: Col, level: Level, mut w: Tools) -> Tree fails 
 pub enum Level { None, Default, Compact }
 
 /// Buffers a task uses again.
-pub struct Tools { none: u64 = 0 }
+pub struct Tools {
+    index: Index = Index {},
+    texts: TextIndex = TextIndex {},
+    fsst: Fsst = Fsst {},
+    onpair: OnPair = OnPair {},
+    zstd: std.compress.zstd.CompressScratch = std.compress.zstd.CompressScratch.new(),
+}
+
+priv fn top(level: Level) -> At { At { compact: level == Level.Compact } }
+
+pub fn Col.nums(c: Col, p: PType) -> Nums { Nums { p, v: extend(c.data, p), nulls: if count_ones(c.nulls) > 0 { c.nulls.clone() } else { [] } } }
 
 priv fn encode_bools(c: Col, level: Level) -> Tree {
-    let t = Tree { enc: Enc.Bool, bufs: [Buf { data: pack_bits(c.data, 0), align: 1 }] }
+    let ones = count_ones(c.data)
+    let null = c.null_count()
+    if level != Level.None && c.n > 0 {
+        if null == c.n { return null_tree() }
+        if ones == 0 || ones == c.n - null {
+            // Only one value, under the validity.
+            let k = Tree { enc: Enc.Constant, bufs: [Buf.new([0x10, if ones > 0 { 1 } else { 0 }], 1)] }
+            if null == 0 { return k }
+            let m = Tree { enc: Enc.Masked, kids: [move k] }
+            put_valid(mut m.kids, c.nulls)
+            return m
+        }
+    }
+    let t = Tree { enc: Enc.Bool, bufs: [Buf.new(pack_bits(c.data, 0), 1)] }
     put_valid(mut t.kids, c.nulls)
     t
 }
 
-priv fn encode_nums(p: PType, c: Col, level: Level, mut w: Tools) -> Tree { prim_tree(c.data.clone(), c.w, c.nulls) }
-priv fn encode_text(utf8: bool, c: Col, level: Level, mut w: Tools) -> Tree { views_tree(c) }
-priv fn encode_time(t: DType, move c: Col, level: Level, mut w: Tools) -> Tree fails { Error } { Tree { enc: Enc.Ext, kids: [encode(t.kids[0], move c, level, mut w)?] } }
-
 /// Unsigned numbers without nulls.
-priv fn encode_ints(p: PType, move v: Vec<u64>, level: Level, mut w: Tools) -> Tree { prim_tree(narrowed(v, p.width()), p.width(), []) }
+priv fn encode_ints(p: PType, move v: Vec<u64>, level: Level, mut w: Tools) -> Tree {
+    if level == Level.None { return prim_tree(narrowed(v, p.width()), p.width(), []) }
+    squeeze(top(level), Nums { p, v: move v }, mut w)
+}
 
+/// The narrowest signed type for `lo..=hi`.
+priv fn narrow_signed(lo: i64, hi: i64) -> PType {
+    if lo >= -128 && hi <= 127 { .I8 } else if lo >= -32768 && hi <= 32767 { .I16 } else if lo >= -2147483648 && hi <= 2147483647 { .I32 } else { .I64 }
+}
+
+/// Decimals that fit in 64 bits are integers of the narrowest type.
+@overflow(wrap)
 priv fn encode_decimal(move c: Col, level: Level, mut w: Tools) -> Tree {
-    let t = Tree { enc: Enc.Decimal, bufs: [Buf { data: std.mem.replace(mut c.data, []), align: std.num.min(c.w, 16) }] }
+    if level != Level.None {
+        if small_decimals(c) is .Some(v) {
+            let lo: i64 = 0
+            let hi: i64 = 0
+            for y in v {
+                lo = std.num.min(lo, y.to_i64())
+                hi = std.num.max(hi, y.to_i64())
+            }
+            let p = narrow_signed(lo, hi)
+            let k = squeeze(top(level).under(0), Nums { p, v: move v, nulls: if c.null_count() > 0 { c.nulls.clone() } else { [] } }, mut w)
+            let t = Tree { enc: Enc.DecimalByteParts, kids: [move k] }
+            put_field(mut t.meta, 1, ptype_num(p))
+            return t
+        }
+    }
+    let t = Tree { enc: Enc.Decimal, bufs: [Buf.new(std.mem.replace(mut c.data, []), std.num.min(c.w, 16))] }
     put_num(mut t.meta, 1, std.u64.trailing_zeros(c.w))
     put_valid(mut t.kids, c.nulls)
     t
+}
+
+@overflow(wrap)
+priv fn small_decimals(c: Col) -> Option<Vec<u64>> {
+    if c.w <= 8 { return .Some(extend(c.data, match c.w { 1 => PType.I8, 2 => PType.I16, 4 => PType.I32, _ => PType.I64 })) }
+    let v: Vec<u64> = Vec.with_capacity(c.n)
+    let words = c.w / 8
+    for i in 0..c.n {
+        let y = std.bytes.load_u64_le(c.data, i * c.w)
+        let sign: u64 = 0 - (y >> 63)
+        for k in 1..words { if std.bytes.load_u64_le(c.data, i * c.w + 8 * k) != sign { return .None } }
+        v.push(y)
+    }
+    .Some(v)
+}
+
+/// Timestamps as days, seconds of the day and ticks, or as integers when that is smaller.
+@overflow(wrap)
+priv fn encode_time(t: DType, move c: Col, level: Level, mut w: Tools) -> Tree fails { Error } {
+    let ticks = t.ticks()?.to_i64()
+    let n = c.nums(PType.I64)
+    let days = Nums { p: PType.I64, v: Vec.with_capacity(c.n), nulls: n.nulls.clone() }
+    let secs = Nums { p: PType.I32, v: Vec.with_capacity(c.n) }
+    let subs = Nums { p: PType.I32, v: Vec.with_capacity(c.n) }
+    let lo: i64 = 0
+    let hi: i64 = 0
+    for y in n.v {
+        let s = y.to_i64() / ticks
+        let d = s / 86400
+        lo = std.num.min(lo, d)
+        hi = std.num.max(hi, d)
+        days.v.push(d.to_u64())
+        secs.v.push((s - d * 86400).to_u64())
+        subs.v.push((y.to_i64() - s * ticks).to_u64())
+    }
+    days.p = narrow_signed(lo, hi)
+    let x = top(level).under(0)
+    let parts = Tree { enc: Enc.DateTimeParts, kids: [squeeze(x, days, mut w), squeeze(x, secs, mut w), squeeze(x, subs, mut w)] }
+    put_field(mut parts.meta, 1, ptype_num(days.p))
+    put_field(mut parts.meta, 2, 6)
+    put_field(mut parts.meta, 3, 6)
+    let whole = Tree { enc: Enc.Ext, kids: [squeeze(top(level), n, mut w)] }
+    if parts.cost() < whole.cost() { parts } else { whole }
 }

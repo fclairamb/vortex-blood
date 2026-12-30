@@ -1,0 +1,351 @@
+/// FSST: a table of at most 255 symbols of 1 to 8 bytes, trained on the texts of a column. Each
+/// text is the codes of the symbols that cover it. A byte that no symbol covers is an escape and
+/// the byte. The training is the one of the fsst-rs crate: 5 rounds, each making the next table
+/// of the symbols of the last one, and of the pairs of them, that would save the most.
+namespace vortex
+
+priv const FSST_MAX: u64 = 255
+priv const FSST_BASE: u64 = 256
+/// The code of a byte without a symbol. A code has the number of the symbol in its low 9 bits,
+/// and its length from bit 12.
+priv const FSST_NONE: u64 = 511 + 4096
+priv const FSST_SLOTS: u64 = 2048
+priv const FSST_SAMPLE: u64 = 1 << 14
+priv const FSST_LINE: u64 = 512
+priv const FSST_ROUNDS: [u64; 5] = [8, 38, 68, 98, 128]
+
+/// The lookups of a table: symbols of 1 and 2 bytes by the first 2 bytes, the longer ones by a
+/// hash of the first 3.
+pub struct Lookup {
+    two: Vec<u16> = Vec.filled(65536, 0),
+    sym: Vec<u64> = Vec.filled(2048, 0),
+    code: Vec<u16> = Vec.filled(2048, 0),
+    mask: Vec<u64> = Vec.filled(2048, 0),
+}
+
+pub struct Fsst {
+    look: Lookup = Lookup {},
+    one: Vec<u16> = Vec.filled(256, 0),
+    /// The symbols: the 256 bytes, then the ones of the table.
+    sym: Vec<u64> = Vec.filled(512, 0),
+    n: u64 = 0,
+    c1: Vec<u32> = Vec.filled(512, 0),
+    c2: Vec<u32> = Vec.filled(262144, 0),
+    /// Which pairs of codes were seen: a bit each.
+    seen: Vec<u64> = Vec.filled(4096, 0),
+    index: Index = Index {},
+    gains: Vec<u64> = [],
+    syms: Vec<u64> = [],
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fsst_hash(v: u64) -> u64 { (v * 2971215073) ^ (v >> 15) }
+
+@inline(always)
+@overflow(wrap)
+priv fn sym_len(s: u64) -> u64 { std.num.max(8 - std.u64.leading_zeros(s) / 8, 1) }
+
+@inline(always)
+@overflow(wrap)
+priv fn fsst_slot(w: u64) -> u64 { fsst_hash(w & 0xff_ffff) & (FSST_SLOTS - 1) }
+
+/// The code of the longest symbol at the start of `w`.
+@inline(always)
+@overflow(wrap)
+pub fn Lookup.longest(l: Lookup, w: u64) -> u64 {
+    let s = fsst_slot(w)
+    if w & l.mask[s] == l.sym[s] && l.code[s].to_u64() != FSST_NONE { return l.code[s].to_u64() }
+    l.two[w & 0xffff].to_u64()
+}
+
+/// Empties the table: the code of a byte is the byte itself.
+@overflow(wrap)
+pub fn Fsst.reset(mut f: Fsst) {
+    for b in 0..256 {
+        f.sym[b] = b
+        f.one[b] = (b + 4096).to_u16()
+    }
+    for i in 256..512 { f.sym[i] = 0 }
+    for i in 0..65536 { f.look.two[i] = f.one[i & 255] }
+    for i in 0..FSST_SLOTS {
+        f.look.code[i] = FSST_NONE.to_u16()
+        f.look.sym[i] = 0
+        f.look.mask[i] = 0
+    }
+    f.n = 0
+}
+
+/// Adds a symbol, unless the place of a longer one is taken.
+@overflow(wrap)
+pub fn Fsst.insert(mut f: Fsst, s: u64) -> bool {
+    let n = sym_len(s)
+    let code = (f.n + FSST_BASE + n * 4096).to_u16()
+    if n == 1 {
+        f.one[s] = code
+    } else if n == 2 {
+        f.look.two[s] = code
+    } else {
+        let i = fsst_slot(s)
+        if f.look.code[i].to_u64() != FSST_NONE { return false }
+        f.look.code[i] = code
+        f.look.sym[i] = s
+        f.look.mask[i] = low_mask(8 * n)
+    }
+    f.sym[FSST_BASE + f.n] = s
+    f.n += 1
+    true
+}
+
+/// Covers a text with the current table, and counts the codes and the pairs of codes.
+@overflow(wrap)
+pub fn Fsst.count(mut f: Fsst, d: [u8], at: u64, end: u64) {
+    let prev: u64 = 511
+    let pos = at
+    while pos < end {
+        let w = word_at(d, pos, end)
+        let c = f.look.longest(w)
+        let k = c & 511
+        f.c1[k] += 1
+        f.pair(prev, k)
+        if c >> 12 > 1 {
+            let first = w & 255
+            f.c1[first] += 1
+            f.pair(prev, first)
+        }
+        pos += c >> 12
+        prev = k
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Fsst.pair(mut f: Fsst, a: u64, b: u64) {
+    let i = a * 512 + b
+    f.c2[i] += 1
+    f.seen[a * 8 + (b >> 6)] = f.seen[a * 8 + (b >> 6)] | (1u64 << (b & 63))
+}
+
+@inline
+@overflow(wrap)
+pub fn Fsst.gain(mut f: Fsst, s: u64, gain: u64) {
+    let c = f.index.code(s)
+    if c == f.gains.len() {
+        f.gains.push(0)
+        f.syms.push(s)
+    }
+    f.gains[c] += gain
+}
+
+/// Whether symbol `a` comes before `b`: the best gain, then the longest, then the largest.
+@inline
+priv fn better(ga: u64, a: u64, gb: u64, b: u64) -> bool {
+    if ga != gb { return ga > gb }
+    if sym_len(a) != sym_len(b) { return sym_len(a) > sym_len(b) }
+    a > b
+}
+
+pub fn Fsst.sift(mut f: Fsst, from: u64, n: u64) {
+    let i = from
+    loop {
+        let best = i
+        for k in 2 * i + 1..std.num.min(2 * i + 3, n) { if better(f.gains[k], f.syms[k], f.gains[best], f.syms[best]) { best = k } }
+        if best == i { return }
+        f.gains.swap(i, best)
+        f.syms.swap(i, best)
+        i = best
+    }
+}
+
+/// Makes the next table of the best symbols. `prune` leaves out the ones that save less than what
+/// they take in the file.
+@overflow(wrap)
+pub fn Fsst.next(mut f: Fsst, share: u64, prune: bool) {
+    f.index.reset()
+    f.gains.clear()
+    f.syms.clear()
+    let least = if prune { 1 } else { std.num.max(5 * share / 128, 1) }
+    for a in 0..511 {
+        let n = f.c1[a].to_u64()
+        if n < least { continue }
+        let s = f.sym[a]
+        let len = sym_len(s)
+        f.gain(s, if len == 1 { n * 8 } else { n * len })
+        if share >= 128 || len == 8 { continue }
+        for i in 0..8 {
+            let m = f.seen[a * 8 + i]
+            while m != 0 {
+                let b = i * 64 + std.u64.trailing_zeros(m)
+                m = m & (m - 1)
+                if b == 511 { continue }
+                let t = f.sym[b]
+                if len + sym_len(t) > 8 { continue }
+                let both = s | (t << (8 * len))
+                f.gain(both, f.c2[a * 512 + b].to_u64() * sym_len(both))
+            }
+        }
+    }
+    f.reset()
+    let n = f.gains.len()
+    let i = n / 2
+    while i > 0 {
+        i -= 1
+        f.sift(i, n)
+    }
+    while n > 0 && f.n < FSST_MAX {
+        let s = f.syms[0]
+        let g = f.gains[0]
+        n -= 1
+        f.gains.swap(0, n)
+        f.syms.swap(0, n)
+        f.sift(0, n)
+        let len = sym_len(s)
+        if prune && (if len == 1 { g / 8 } else { g }) <= len + 1 { continue }
+        let _ = f.insert(s)
+    }
+    // The symbols of one byte are where no symbol of two bytes is.
+    f.fill_ones()
+}
+
+@overflow(wrap)
+pub fn Fsst.fill_ones(mut f: Fsst) {
+    for i in 0..65536 { if f.look.two[i] < 0x2000 { f.look.two[i] = f.one[i & 255] } }
+}
+
+/// Forgets the counts of the last round.
+pub fn Fsst.forget(mut f: Fsst) {
+    std.slice.fill(mut f.c1[0..512], 0)
+    for a in 0..512 {
+        for i in 0..8 {
+            let m = f.seen[a * 8 + i]
+            while m != 0 {
+                f.c2[a * 512 + i * 64 + std.u64.trailing_zeros(m)] = 0
+                m = m & (m - 1)
+            }
+            f.seen[a * 8 + i] = 0
+        }
+    }
+}
+
+/// Makes the table of the texts, and puts its symbols in the order of the crate: 2 bytes that no
+/// longer symbol starts with, the other ones of 2 bytes, 3 to 8 bytes, then 1 byte.
+@overflow(wrap)
+pub fn Fsst.train(mut f: Fsst, t: Texts) -> Vec<u64> {
+    f.reset()
+    let total = t.bytes()
+    let lines: Vec<u64> = []
+    if total < FSST_SAMPLE {
+        for s in t.spans { if span_len(s) > 0 { lines.push(s) } }
+    } else {
+        let rnd = fsst_hash(4637947)
+        let size: u64 = 0
+        while size < FSST_SAMPLE {
+            rnd = fsst_hash(rnd)
+            let i = rnd % t.spans.len()
+            while span_len(t.spans[i]) == 0 { i = (i + 1) % t.spans.len() }
+            let s = t.spans[i]
+            rnd = fsst_hash(rnd)
+            let from = FSST_LINE * (rnd % (1 + (span_len(s) - 1) / FSST_LINE))
+            let n = std.num.min(FSST_LINE, span_len(s) - from)
+            lines.push(span(span_start(s) + from, n))
+            size += n
+        }
+    }
+    for share in FSST_ROUNDS {
+        for i in 0..lines.len() {
+            if share < 128 && fsst_hash(i) & 127 > share { continue }
+            f.count(t.data, span_start(lines[i]), span_start(lines[i]) + span_len(lines[i]))
+        }
+        f.next(share, share >= 128 && total < FSST_SAMPLE)
+        f.forget()
+    }
+    let all: Vec<u64> = f.sym[FSST_BASE..FSST_BASE + f.n].to_vec()
+    let out: Vec<u64> = []
+    for shared in [false, true] {
+        for s in all {
+            if sym_len(s) != 2 { continue }
+            let long = false
+            for o in all { long = long || (sym_len(o) > 2 && o & 0xffff == s) }
+            if long == shared { out.push(s) }
+        }
+    }
+    for len in [3u64, 4, 5, 6, 7, 8, 1] { for s in all { if sym_len(s) == len { out.push(s) } } }
+    f.load(out)
+    out
+}
+
+/// Prepares the lookups for the symbols, whose codes are their places.
+@overflow(wrap)
+pub fn Fsst.load(mut f: Fsst, syms: [u64]) {
+    for b in 0..256 { f.one[b] = FSST_NONE.to_u16() }
+    for i in 0..syms.len() { if sym_len(syms[i]) == 1 { f.one[syms[i]] = (i + 4096).to_u16() } }
+    for i in 0..65536 { f.look.two[i] = f.one[i & 255] }
+    for i in 0..FSST_SLOTS {
+        f.look.code[i] = FSST_NONE.to_u16()
+        // No word is equal to this symbol once masked.
+        f.look.sym[i] = 1
+        f.look.mask[i] = 0
+    }
+    for i in 0..syms.len() {
+        let s = syms[i]
+        let n = sym_len(s)
+        if n == 2 { f.look.two[s] = (i + 2 * 4096).to_u16() }
+        if n > 2 {
+            let k = fsst_slot(s)
+            f.look.code[k] = (i + n * 4096).to_u16()
+            f.look.sym[k] = s
+            f.look.mask[k] = low_mask(8 * n)
+        }
+    }
+}
+
+/// Writes the codes of a text to `out` from `o`, and gives where they end.
+@inline
+@overflow(wrap)
+priv fn fsst_text(l: Lookup, d: [u8], at: u64, end: u64, mut out: [u8], o: u64) -> u64 {
+    let two: [u16] = l.two
+    let syms: [u64] = l.sym
+    let masks: [u64] = l.mask
+    let codes: [u16] = l.code
+    let pos = at
+    let to = o
+    while pos < end {
+        let w = word_at(d, pos, end)
+        let s = fsst_slot(w)
+        let c = if w & masks[s] == syms[s] { codes[s].to_u64() } else { two[w & 0xffff].to_u64() }
+        out[to] = c.to_u8()
+        out[to + 1] = w.to_u8()
+        // Only an escape keeps the second byte.
+        to += if c == FSST_NONE { 2 } else { 1 }
+        pos += c >> 12
+    }
+    to
+}
+
+@overflow(wrap)
+priv fn fsst(x: At, t: Texts, mut tools: Tools) -> Tree {
+    let rows = t.spans.len()
+    let syms = tools.fsst.train(t)
+    let total = t.bytes()
+    let wide = 2 * total > 0x7fff_ffff
+    let out = Vec.zeroed_u8(2 * total + 2)
+    let lens = Nums { p: PType.I32, v: Vec.with_capacity(rows) }
+    let offs = Nums { p: if wide { PType.I64 } else { PType.I32 }, v: Vec.with_capacity(rows + 1) }
+    offs.v.push(0)
+    let o: u64 = 0
+    for s in t.spans {
+        o = fsst_text(tools.fsst.look, t.data, span_start(s), span_start(s) + span_len(s), mut out, o)
+        lens.v.push(span_len(s))
+        offs.v.push(o)
+    }
+    out.truncate(o)
+    let sizes: Vec<u8> = []
+    for s in syms { sizes.push(sym_len(s).to_u8()) }
+    let r = Tree { enc: Enc.Fsst, bufs: [Buf.new(narrowed(syms, 8), 8), Buf.new(move sizes, 1), Buf.new(move out, 1)] }
+    put_num(mut r.meta, 1, 6)
+    put_num(mut r.meta, 2, ptype_num(offs.p))
+    r.kids.push(child(x, 0, lens, mut tools))
+    r.kids.push(child(x, 0, offs, mut tools))
+    valid_kid(x, mut r.kids, t.nulls)
+    r
+}

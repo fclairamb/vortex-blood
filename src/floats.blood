@@ -1,0 +1,258 @@
+/// Compresses floats: as the integers they are once multiplied by a power of ten (ALP), or cut in
+/// two when they have no short decimal form (ALP-RD).
+namespace vortex
+
+priv const SWEET_64: f64 = 6755399441055744.0
+
+priv const SWEET_32: f32 = 12582912.0
+
+/// The integer of a float for the exponents `e` and `f`, whether it gives the float back or not.
+@inline(always)
+@overflow(wrap)
+priv fn alp_code(b: u64, e: u64, f: u64, small: bool) -> i64 {
+    if small {
+        let s = std.f32.from_bits(b.to_u32()) * F10_32[e] * IF10_32[f]
+        return ((s + SWEET_32) - SWEET_32).to_i32().to_i64()
+    }
+    let s = std.f64.from_bits(b) * F10_64[e] * IF10_64[f]
+    ((s + SWEET_64) - SWEET_64).to_i64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn alp_back(c: i64, e: u64, f: u64, small: bool) -> u64 {
+    if small { return (c.to_i32().to_f32() * F10_32[f] * IF10_32[e]).to_bits().to_u64() }
+    (c.to_f64() * F10_64[f] * IF10_64[e]).to_bits()
+}
+
+/// 64 values that are not null, in runs of 8, spread over the array.
+priv fn alp_sample(n: Nums) -> Vec<u64> {
+    let rows = n.v.len()
+    let out: Vec<u64> = []
+    if rows <= 64 {
+        for i in 0..rows { if !n.is_null(i) { out.push(n.v[i]) } }
+        return out
+    }
+    let gap = (rows - 8) / 7
+    let i: u64 = 0
+    for k in 0..8 {
+        i = std.num.max(i, k * gap)
+        while out.len() < 8 * (k + 1) && i < rows {
+            if !n.is_null(i) { out.push(n.v[i]) }
+            i += 1
+        }
+    }
+    out
+}
+
+/// The bytes the sample takes for these exponents, or `limit` when it takes as much or more.
+@overflow(wrap)
+priv fn alp_size(s: [u64], e: u64, f: u64, small: bool, limit: u64) -> u64 {
+    let patch: u64 = if small { 6 } else { 10 }
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    let all_lo = lo
+    let all_hi = hi
+    let patches: u64 = 0
+    for b in s {
+        let c = alp_code(b, e, f, small)
+        all_lo = std.num.min(all_lo, c)
+        all_hi = std.num.max(all_hi, c)
+        if alp_back(c, e, f, small) == b {
+            lo = std.num.min(lo, c)
+            hi = std.num.max(hi, c)
+        } else {
+            patches += 1
+            if patches * patch > limit { return limit + 1 }
+        }
+    }
+    if patches == s.len() {
+        lo = all_lo
+        hi = all_hi
+    }
+    let d = hi - lo
+    let width: u64 = if d < 0 { if small { 32 } else { 64 } } else { bit_len(d.to_u64()) }
+    (s.len() * width + 7) / 8 + patches * patch
+}
+
+/// The exponents that make the sample the smallest. Of two as good, the ones that scale the least.
+priv fn alp_exponents(s: [u64], small: bool) -> (u64, u64) {
+    if s.len() == 0 { return (0, 0) }
+    let e: u64 = 0
+    let f: u64 = 0
+    let best = alp_size(s, 0, 0, small, 1 << 32)
+    let a: u64 = if small { 10 } else { 18 }
+    while a > 0 {
+        a -= 1
+        for b in 0..a + 1 {
+            let k = if small { alp_size(s, a, b, true, best) } else { alp_size(s, a, b, false, best) }
+            if k < best || (k == best && a - b < e - f) {
+                best = k
+                e = a
+                f = b
+            }
+        }
+    }
+    (e, f)
+}
+
+/// Writes the integers of `v` to `out`, and gives how many do not give their float back. Their
+/// rows are marked in `miss`.
+@inline(always)
+@overflow(wrap)
+priv fn alp_codes(v: [u64], mut out: [u64], mut miss: [u8], e: u64, f: u64, small: bool) -> u64 {
+    let k: u64 = 0
+    for i in 0..v.len() {
+        let c = alp_code(v[i], e, f, small)
+        out[i] = c.to_u64()
+        let m: u64 = if alp_back(c, e, f, small) != v[i] { 1 } else { 0 }
+        miss[i] = m.to_u8()
+        k += m
+    }
+    k
+}
+
+priv fn alp(x: At, n: Nums, mut tools: Tools) -> Tree {
+    let small = n.p == PType.F32
+    let rows = n.v.len()
+    let (e, f) = alp_exponents(alp_sample(n), small)
+    let k = Nums { p: if small { PType.I32 } else { PType.I64 }, v: Vec.filled(rows, 0), nulls: n.nulls.clone() }
+    let miss: Vec<u8> = Vec.filled(rows, 0)
+    let count = if small { alp_codes(n.v, mut k.v, mut miss, e, f, true) } else { alp_codes(n.v, mut k.v, mut miss, e, f, false) }
+    let t = Tree { enc: Enc.Alp }
+    put_num(mut t.meta, 1, e)
+    put_num(mut t.meta, 2, f)
+    let kids: Vec<Tree> = []
+    if count > 0 {
+        // A patch has the integer of a good row, so that it does not widen the range.
+        let fill: u64 = 0
+        for i in 0..rows {
+            if miss[i] == 0 && !n.is_null(i) {
+                fill = k.v[i]
+                break
+            }
+        }
+        let idx: Vec<u64> = Vec.with_capacity(count)
+        let vals: Vec<u64> = Vec.with_capacity(count)
+        let offs: Vec<u64> = []
+        for i in 0..rows {
+            if i % BLOCK == 0 { offs.push(idx.len()) }
+            if miss[i] == 0 { continue }
+            k.v[i] = fill
+            idx.push(i)
+            vals.push(n.v[i])
+        }
+        put_bytes(mut t.meta, 3, patch_meta(count, PType.U64, offs.len()))
+        kids.push(leaf(x, Nums { p: PType.U64, v: move idx }))
+        kids.push(leaf(x, Nums { p: n.p, v: move vals }))
+        kids.push(leaf(x, Nums { p: PType.U64, v: move offs }))
+    }
+    t.kids.push(child(x, 0, k, mut tools))
+    for c in move kids { t.kids.push(move c) }
+    t
+}
+
+/// The left parts of floats that are frequent, and where the floats are cut.
+struct Cut { left: Vec<u64> = [], right: u64 = 0, held: u64 = 0 }
+
+/// The cut and the 8 left parts that make a sample the smallest.
+@overflow(wrap)
+priv fn best_cut(n: Nums) -> Cut {
+    let bits = n.p.width() * 8
+    let rows = n.v.len()
+    let s: Vec<u64> = []
+    if rows <= 4096 {
+        for y in n.v { s.push(y >> (bits - 16)) }
+    } else {
+        let gap = (rows - 64) / 63
+        for k in 0..64 { for i in k * gap..k * gap + 64 { s.push(n.v[i] >> (bits - 16)) } }
+    }
+    let total = s.len()
+    std.slice.sort_u64(mut s)
+    // The left parts of 16 bits, and how many floats have each.
+    let groups: Vec<(u64, u64)> = []
+    for y in s {
+        let last = groups.len()
+        if last > 0 && groups[last - 1].0 == y { groups[last - 1].1 += 1 } else { groups.push((y, 1)) }
+    }
+    let best = Cut {}
+    let size = 0.0f64
+    let cut: u64 = 16
+    while cut >= 1 {
+        let c = Cut { right: bits - cut }
+        let counts: Vec<u64> = []
+        for g in groups {
+            let at: u64 = 0
+            while at < counts.len() && g.1 <= counts[at] { at += 1 }
+            if at == 8 { continue }
+            insert(mut counts, at, g.1)
+            insert(mut c.left, at, g.0)
+            if counts.len() > 8 {
+                counts.truncate(8)
+                c.left.truncate(8)
+            }
+        }
+        for k in counts { c.held += k }
+        let k = (c.right + left_bits(c.left.len())).to_f64() + ((total - c.held) * 32).to_f64() / total.to_f64()
+        if cut == 16 || k <= size {
+            size = k
+            best = move c
+        }
+        // One bit less: the pairs that only differ in it become one.
+        let next: Vec<(u64, u64)> = []
+        for g in groups {
+            let last = next.len()
+            if last > 0 && next[last - 1].0 == g.0 >> 1 { next[last - 1].1 += g.1 } else { next.push((g.0 >> 1, g.1)) }
+        }
+        groups = move next
+        cut -= 1
+    }
+    best
+}
+
+priv fn left_bits(n: u64) -> u64 { std.num.max(bit_len(n - 1), 1) }
+
+/// Floats cut in two: the left part is a code of a few frequent ones, the right part is packed.
+@overflow(wrap)
+priv fn alp_rd(x: At, n: Nums) -> Tree {
+    let rows = n.v.len()
+    let c = best_cut(n)
+    let mask = low_mask(c.right)
+    let left = Nums { p: PType.U16, v: Vec.filled(rows, 0), nulls: n.nulls.clone() }
+    let right = Nums { p: if n.p == PType.F32 { PType.U32 } else { PType.U64 }, v: Vec.filled(rows, 0) }
+    let idx: Vec<u64> = []
+    let vals: Vec<u64> = []
+    let offs: Vec<u64> = []
+    let k = c.left.len()
+    for i in 0..rows {
+        if i % BLOCK == 0 { offs.push(idx.len()) }
+        let y = n.v[i]
+        right.v[i] = y & mask
+        let l = y >> c.right
+        let code: u64 = 0
+        while code < k && c.left[code] != l { code += 1 }
+        if code == k {
+            idx.push(i)
+            vals.push(l)
+            code = 0
+        }
+        left.v[i] = code
+    }
+    let t = Tree { enc: Enc.AlpRd }
+    put_num(mut t.meta, 1, c.right)
+    put_num(mut t.meta, 2, k)
+    let words: Vec<u8> = []
+    for l in c.left { put_varint(mut words, l) }
+    put_bytes(mut t.meta, 3, words)
+    put_field(mut t.meta, 4, 1)
+    t.kids.push(pack_tree_of(x, left, left_bits(k), 0))
+    t.kids.push(pack_tree_of(x, right, c.right, 0))
+    if idx.len() > 0 {
+        put_bytes(mut t.meta, 5, patch_meta(idx.len(), PType.U64, offs.len()))
+        let w = std.num.max(bit_len(idx[idx.len() - 1]), 1)
+        t.kids.push(pack_tree_of(x, Nums { p: PType.U64, v: move idx }, w, 0))
+        t.kids.push(leaf(x, Nums { p: PType.U16, v: move vals }))
+        t.kids.push(leaf(x, Nums { p: PType.U64, v: move offs }))
+    }
+    t
+}
