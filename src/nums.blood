@@ -143,10 +143,18 @@ priv fn bit_len(x: u64) -> u64 { 64 - std.u64.leading_zeros(x) }
 /// The values with a number each, in the order they came.
 pub struct Index { keys: Vec<u64> = Vec.filled(1024, 0), codes: Vec<u32> = Vec.filled(1024, 0), size: u64 = 1024, n: u64 = 0 }
 
-pub fn Index.reset(mut t: Index) {
-    t.size = 1024
+pub fn Index.reset(mut t: Index) { t.reset_for(0) }
+
+/// Empties the table, with room for `n` values, up to a limit.
+pub fn Index.reset_for(mut t: Index, n: u64) {
+    t.size = if n <= 512 { 1024 } else if n <= 1024 { 2048 } else { 4096 }
     t.n = 0
-    std.slice.fill(mut t.codes[0..1024], 0)
+    if t.codes.len() < t.size {
+        t.keys = Vec.filled(t.size, 0)
+        t.codes = Vec.filled(t.size, 0)
+    } else {
+        std.slice.fill(mut t.codes[0..t.size], 0)
+    }
 }
 
 /// The slot where `key` is, or the free one where it goes.
@@ -185,15 +193,19 @@ pub fn Index.grow(mut t: Index) {
     }
 }
 
-/// How many distinct values there are, and the rows of the most frequent one.
-priv fn spread_of(n: Nums, mut t: Index) -> (u64, u64) {
-    t.reset()
+/// How many distinct values there are, and the rows of the most frequent one. It stops when more
+/// than half of the values are distinct: neither a dictionary nor a frequent value is possible.
+priv fn spread_of(n: Nums, valid: u64, mut t: Index) -> (u64, u64) {
+    t.reset_for(n.v.len())
     let count: Vec<u64> = []
     let top: u64 = 0
     for i in 0..n.v.len() {
         if n.is_null(i) { continue }
         let c = t.code(n.v[i])
-        if c == count.len() { count.push(0) }
+        if c == count.len() {
+            if 2 * (c + 1) > valid { return (c + 1, 0) }
+            count.push(0)
+        }
         count[c] += 1
         top = std.num.max(top, count[c])
     }
@@ -290,7 +302,7 @@ priv fn smallest(x: At, n: Nums, f: Facts, rows: u64, list: [Scheme], mut tools:
     for s in list {
         if s == Scheme.Dict || s == Scheme.Sparse {
             if f.valid == 0 { continue }
-            if spread.0 == 0 { spread = spread_of(n, mut tools.index) }
+            if spread.0 == 0 { spread = spread_of(n, f.valid, mut tools.index) }
             if s == Scheme.Dict && 2 * spread.0 > f.valid { continue }
             if s == Scheme.Sparse && 10 * (n.v.len() - f.valid) <= 9 * n.v.len() && (10 * spread.1 < 9 * f.valid || spread.1 == f.valid) { continue }
         }
@@ -578,7 +590,7 @@ priv fn dict_nums(x: At, n: Nums, mut tools: Tools) -> Tree {
     let null: u64 = NO_ROW
     let prev: u64 = 0
     let code: u64 = NO_ROW
-    tools.index.reset()
+    tools.index.reset_for(n.v.len())
     for i in 0..n.v.len() {
         if n.is_null(i) {
             if null == NO_ROW {
@@ -681,7 +693,7 @@ priv fn sparse(x: At, n: Nums, f: Facts, mut tools: Tools) -> Option<Tree> {
     let none = 10 * (rows - f.valid) > 9 * rows
     let fill: u64 = 0
     if !none {
-        tools.index.reset()
+        tools.index.reset_for(n.v.len())
         let count: Vec<u64> = []
         let top: u64 = 0
         for i in 0..rows {

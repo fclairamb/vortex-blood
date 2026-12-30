@@ -54,8 +54,9 @@ pub fn Zones.add(mut z: Zones, t: DType, col: Col, lo: u64) {
     if nulls < hi - lo {
         if text {
             ends = text_ends(c, lo, hi)
-        } else if s.kind == Kind.Prim {
-            let r = prim_ends(s.ptype, c, lo, hi)
+        } else if s.kind == Kind.Prim || (s.kind == Kind.Decimal && c.w <= 8) {
+            let p = if s.kind == Kind.Prim { s.ptype } else { match c.w { 1 => PType.I8, 2 => PType.I16, 4 => PType.I32, _ => PType.I64 } }
+            let r = prim_ends(p, c, lo, hi)
             ends = r.0
             nans = r.1
         } else {
@@ -152,19 +153,30 @@ priv fn raise(mut b: Vec<u8>, utf8: bool) -> bool {
     false
 }
 
+/// The rows of the smallest and the largest text. The first 8 bytes settle most of the rows.
 priv fn text_ends(c: Col, lo: u64, hi: u64) -> Option<(u64, u64)> {
     let a = NO_ROW
     let b = NO_ROW
+    let least: u64 = 0
+    let most: u64 = 0
     for i in lo..hi {
         if c.is_null(i) { continue }
+        let at = span_start(c.spans[i])
+        let k = std.u64.swap_bytes(word_at(c.data, at, at + span_len(c.spans[i])))
         if a == NO_ROW {
             a = i
             b = i
+            least = k
+            most = k
             continue
         }
-        if c.spans[i] == c.spans[i - 1] { continue }
-        let v = text_of(c, i)
-        if v.cmp(text_of(c, a)) == Ordering.Less { a = i } else if v.cmp(text_of(c, b)) == Ordering.Greater { b = i }
+        if k <= least && (k < least || text_of(c, i).cmp(text_of(c, a)) == Ordering.Less) {
+            a = i
+            least = k
+        } else if k >= most && (k > most || text_of(c, i).cmp(text_of(c, b)) == Ordering.Greater) {
+            b = i
+            most = k
+        }
     }
     if a == NO_ROW { .None } else { .Some((a, b)) }
 }

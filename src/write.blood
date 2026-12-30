@@ -11,7 +11,7 @@ priv const CHUNK_BYTES: u64 = 1 << 20
 priv const STEP_ROWS: u64 = 16 * BLOCK_ROWS
 
 /// Chunks that wait before they are encoded together.
-priv const QUEUE: u64 = 32
+priv const QUEUE: u64 = 64
 
 @derive(Copy)
 pub struct Options { level: Level = Level.Default, threads: u64 = 0 }
@@ -103,13 +103,17 @@ priv fn Writer.collect(mut w: Writer, last: bool) needs { std.tasks.Tasks } fail
     }
     let width = std.num.min(if w.threads == 0 { std.tasks.Tasks.width() } else { w.threads }, jobs.len())
     let level = w.level
+    // Texts take the longest: they go first, so that no thread ends long after the others.
+    let order: Vec<u64> = []
+    for text in [true, false] { for i in 0..jobs.len() { if (jobs[i].t.kind == Kind.Utf8) == text { order.push(i) } } }
     let next = std.sync.Atomic.new<u64>(0)
     let made = std.tasks.run_workers(width) { (_k: u64) -> Vec<(u64, Packed)> =>
         let tools = Tools {}
         let out: Vec<(u64, Packed)> = []
         loop {
-            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
-            if i >= jobs.len() { return out }
+            let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if k >= order.len() { return out }
+            let i = order[k]
             let p = try { pack_tree(encode(jobs[i].t, jobs[i].c, level, mut tools)?) } catch { e => Packed { error: .Some(move e) } }
             out.push((i, move p))
         }
