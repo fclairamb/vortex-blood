@@ -102,7 +102,6 @@ pub fn Field.few(mut f: Field) -> bool {
     if f.level != Level.None && !(f.t.kind == Kind.Prim && f.t.ptype == PType.F16) {
         let w = Tools {}
         let x = top(f.level)
-        x.trial = true
         let t = if text { squeeze_text(x, f.t.kind == Kind.Utf8, Texts { data: c.data, spans: c.spans, nulls: c.nulls }, mut w) } else { squeeze(x, c.nums(f.t.ptype), mut w) }
         return t.enc == Enc.Dict
     }

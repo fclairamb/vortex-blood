@@ -170,7 +170,7 @@ priv fn smallest_text(x: At, utf8: bool, t: Texts, rows: u64, list: [Scheme], mu
         let o = apply_text(x, utf8, s, t, mut tools)
         let fixed: u64 = match o.enc {
             .Fsst => o.bufs[0].size + o.bufs[1].size,
-            .OnPair => o.bufs[0].size + o.kids[0].cost() - NODE - BUFFER + padding(o.kids[2], t.spans.len() + 1),
+            .OnPair => o.bufs[0].size + o.kids[0].cost() - NODE - BUFFER + padding(o.kids[2], t.spans.len() + 1) + (if o.kids[1].enc == Enc.Pco { o.kids[1].bufs[0].size } else { 0 }),
             _ => 0,
         }
         let k = o.cost() - fixed + (fixed * t.spans.len() + rows - 1) / rows

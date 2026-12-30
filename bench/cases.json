@@ -1,5 +1,5 @@
 {
- "comment": "The read cases of vortex-go (bench/cases.json), run by the three harnesses. {version} is .vortex-version of vortex-go, {rows} is 10000000. filter: column < lt keeps about 1% of the rows. range: the fractions of the rows of the row-range case.",
+ "comment": "The cases of vortex-go (bench/cases.json), without the ones of dbbat, run by the three harnesses. {version} is .vortex-version of vortex-go, {rows} is 10000000. filter: column < lt keeps about 1% of the rows. range: the fractions of the rows of the row-range case. write: the first 1,048,576 rows, to memory.",
  "data": {
   "gen16": {
    "file": ".cache/bench/gen16-{rows}.vortex",
@@ -129,6 +129,51 @@
    "name": "clickbench_hits/scan_range",
    "data": "clickbench_hits",
    "op": "scan_range"
+  },
+  {
+   "name": "gen16/write_default",
+   "data": "gen16",
+   "op": "write_default"
+  },
+  {
+   "name": "gen16/write_none",
+   "data": "gen16",
+   "op": "write_none"
+  },
+  {
+   "name": "gen16/write_compact",
+   "data": "gen16",
+   "op": "write_compact"
+  },
+  {
+   "name": "tpch_lineitem/write_default",
+   "data": "tpch_lineitem",
+   "op": "write_default"
+  },
+  {
+   "name": "tpch_lineitem/write_none",
+   "data": "tpch_lineitem",
+   "op": "write_none"
+  },
+  {
+   "name": "tpch_lineitem/write_compact",
+   "data": "tpch_lineitem",
+   "op": "write_compact"
+  },
+  {
+   "name": "clickbench_hits/write_default",
+   "data": "clickbench_hits",
+   "op": "write_default"
+  },
+  {
+   "name": "clickbench_hits/write_none",
+   "data": "clickbench_hits",
+   "op": "write_none"
+  },
+  {
+   "name": "clickbench_hits/write_compact",
+   "data": "clickbench_hits",
+   "op": "write_compact"
   }
  ]
 }
