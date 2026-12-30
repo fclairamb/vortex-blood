@@ -1,0 +1,12 @@
+name: Setup Blood
+description: Installs the Blood version that package.blood pins.
+
+runs:
+  using: composite
+  steps:
+    # The installer checks the SHA-256 of the archive.
+    - shell: bash
+      run: |
+        version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' package.blood)
+        curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$version"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

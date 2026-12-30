@@ -46,6 +46,10 @@ pub struct DType {
 
 priv fn prim_type(p: PType) -> DType { DType { kind: Kind.Prim, ptype: p } }
 
+/// Integers that stand for the values of a column: null where they are.
+priv fn ints_like(p: PType, t: DType) -> DType { DType { kind: Kind.Prim, ptype: p, nullable: t.nullable } }
+
+
 /// The type the values are stored as: extensions are their storage.
 pub fn DType.storage(t: view DType) -> view DType from { t } {
     if t.kind == Kind.Extension { DType.storage(t.kids[0]) } else { t }

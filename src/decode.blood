@@ -173,7 +173,7 @@ priv fn kid_ints(
 @overflow(wrap)
 priv fn widen(b: [u8], p: PType, n: u64, mut out: [u64]) -> bool {
     let d = b[0..n * p.width()]
-    let o = out[0..n]
+    let _o = out[0..n]
     let any: u64 = 0
     match p {
         .U8 => { for i in 0..n { out[i] = d[i].to_u64() } },
@@ -312,7 +312,7 @@ priv fn dec_decimal_parts(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u6
     if !p.signed() { fail bad("the top part of a decimal is unsigned") }
     if m.num[2] != 0 { fail unsupported("decimals in more than one part") }
     n.shape(0, 1)?
-    let a = kid(c, n, 0, prim_type(p), rows, lo, cnt, mut pool)?
+    let a = kid(c, n, 0, ints_like(p, t), rows, lo, cnt, mut pool)?
     a.kind = Kind.Decimal
     a
 }
@@ -442,7 +442,7 @@ priv fn dec_zigzag(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut 
         .I64 => .U64,
         _ => fail bad("zigzag for an unsigned column"),
     }
-    let a = owned(kid(c, n, 0, prim_type(u), rows, lo, cnt, mut pool)?, c.env, mut pool)
+    let a = owned(kid(c, n, 0, ints_like(u, t), rows, lo, cnt, mut pool)?, c.env, mut pool)
     let from = a.data.at
     let to = from + (a.data.len + 7) / 8 * 8
     unzigzag_all(mut a.data.own[from..to], bits)
@@ -557,7 +557,7 @@ priv fn scalar_arr(s: Scalar, t: DType, n: u64, mut pool: Pool) -> Arr fails { E
 priv fn dec_dict(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
     let m = Msg.read(n.meta)?
     n.shape(0, 2)?
-    let codes = kid(c, n, 0, prim_type(m.int_type(2)?), rows, lo, cnt, mut pool)?
+    let codes = kid(c, n, 0, ints_like(m.int_type(2)?, t), rows, lo, cnt, mut pool)?
     let vlen = m.count(1)?
     let values = kid(c, n, 1, t, vlen, 0, vlen, mut pool)?
     gather_owned(move values, move codes, c.env, mut pool)?
@@ -731,7 +731,7 @@ priv fn dec_alp(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut poo
     let top: u64 = if double { 18 } else { 10 }
     if m.num[1] > top || m.num[2] > top { fail bad("ALP exponents ${m.num[1]} and ${m.num[2]}") }
     if n.bufs.n != 0 { fail bad("${n.bufs.n} buffers, want 0") }
-    let a = owned(kid(c, n, 0, prim_type(if double { PType.I64 } else { PType.I32 }), rows, lo, cnt, mut pool)?, c.env, mut pool)
+    let a = owned(kid(c, n, 0, ints_like(if double { PType.I64 } else { PType.I32 }, t), rows, lo, cnt, mut pool)?, c.env, mut pool)
     let from = a.data.at
     let to = from + a.data.len
     if double { alp64(mut a.data.own[from..to], m.num[1], m.num[2]) } else { alp32(mut a.data.own[from..to], m.num[1], m.num[2]) }
@@ -768,7 +768,7 @@ priv fn dec_alprd(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut p
     for d in dict { if d > 0xffff { fail bad("a dictionary code past 16 bits") } }
     let lp = m.int_type(4)?
     if lp.signed() { fail bad("signed left parts") }
-    let left = kid(c, n, 0, prim_type(lp), rows, lo, cnt, mut pool)?
+    let left = kid(c, n, 0, ints_like(lp, t), rows, lo, cnt, mut pool)?
     let a = owned(kid(c, n, 1, prim_type(if double { PType.U64 } else { PType.U32 }), rows, lo, cnt, mut pool)?, c.env, mut pool)
     let base = a.data.at
     let w = bits / 8
@@ -847,7 +847,7 @@ priv fn dec_datetimeparts(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u6
     let a = prim_arr(8, cnt, Data {})
     for k in 0..3 {
         let p = m.int_type(k + 1)?
-        let part = kid(c, n, k, prim_type(p), rows, lo, cnt, mut pool)?
+        let part = kid(c, n, k, ints_like(p, t), rows, lo, cnt, mut pool)?
         if part.nulls && k > 0 { fail bad("nulls in the seconds of timestamps") }
         let from = part.data.of(c.env)
         let bits = p.width() * 8
@@ -884,7 +884,7 @@ priv fn dec_rle(c: Ctx, n: Node, t: DType, rows: u64, mut pool: Pool) -> Arr fai
     if ilen % BLOCK != 0 || off > ilen || rows > ilen - off { fail bad("$ilen run indexes for $rows rows from $off") }
     if olen != ilen / BLOCK || ilen < vlen { fail bad("$olen offsets and $vlen values for $ilen run indexes") }
     let values = kid(c, n, 0, t, vlen, 0, vlen, mut pool)?
-    let idx = kid(c, n, 1, prim_type(ip), ilen, 0, ilen, mut pool)?
+    let idx = kid(c, n, 1, ints_like(ip, t), ilen, 0, ilen, mut pool)?
     let offs = kid_ints(c, n, 2, "run offsets", op, olen, 0, olen, mut pool)?
     let w = t.ptype.width()
     let out = pool.take(rows * w)

@@ -4,7 +4,8 @@ A reader and a writer for the [Vortex](https://vortex.dev) columnar file format,
 [Blood](https://blood-lang.org). It follows [vortex-go](https://github.com/fclairamb/vortex-go)
 and is compared with it and with the [Rust reference](https://github.com/vortex-data/vortex).
 
-It reads and writes the files of release 0.99.0. Rust and Go read the files it writes.
+It reads and writes the files of release [0.99.0](https://github.com/vortex-data/vortex/releases/tag/0.99.0).
+Rust and Go read the files it writes.
 
 ## Performance
 
@@ -144,13 +145,19 @@ What does not:
 blood test
 ```
 
-- The 49 reference files in `testdata/` (from vortex-go) have the hashes that the Rust reference
-  computed, for each column.
+- The 50 reference files in `testdata/` (49 are from vortex-go) have the hashes that the Rust
+  reference computed, for each column.
 - Scans are compared with a plain read, for several ranges, all operators, 1 and 4 threads.
-- The 49 files are written again at the three levels, and read back with the same hashes. Rust and
-  Go were also run by hand on the results, and read the same values.
-  So did Rust on 180 files of random columns.
-- Damaged copies of the 49 files give an error or wrong values, never a crash.
+- The 50 files are written again at the three levels, and read back with the same hashes.
+- Damaged copies of the 50 files give an error or wrong values, never a crash.
+
+CI also runs them with the address, thread and overflow checks. Then Rust reads the files that Blood
+writes, from the 50 files and from files of random columns. Each night, Blood reads the files of
+every Vortex release since 0.64.0, and new random files.
+
+```bash
+make check interop random
+```
 
 ## License
 

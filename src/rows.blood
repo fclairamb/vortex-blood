@@ -48,7 +48,7 @@ priv fn decode_rows(c: Ctx, n: Node, t: DType, rows: u64, sel: [u64], mut pool: 
         .Dict => {
             let m = Msg.read(n.meta)?
             n.shape(0, 2)?
-            let .Some(codes) = kid_rows(c, n, 0, prim_type(m.int_type(2)?), rows, sel, mut pool)? else { return .None }
+            let .Some(codes) = kid_rows(c, n, 0, ints_like(m.int_type(2)?, t), rows, sel, mut pool)? else { return .None }
             let vlen = m.count(1)?
             let values = kid(c, n, 1, t, vlen, 0, vlen, mut pool)?
             .Some(gather_owned(move values, move codes, c.env, mut pool)?)
@@ -147,7 +147,7 @@ priv fn rows_alp(c: Ctx, n: Node, t: DType, rows: u64, sel: [u64], mut pool: Poo
     // The other checks are in `dec_alp`, which is used when this one gives up.
     if t.kind != Kind.Prim || (!double && t.ptype != PType.F32) || m.num[1] > (if double { 18 } else { 10 })
         || m.num[2] > (if double { 18 } else { 10 }) || n.kids.n < first { return .None }
-    let .Some(x) = kid_rows(c, n, 0, prim_type(if double { PType.I64 } else { PType.I32 }), rows, sel, mut pool)? else { return .None }
+    let .Some(x) = kid_rows(c, n, 0, ints_like(if double { PType.I64 } else { PType.I32 }, t), rows, sel, mut pool)? else { return .None }
     let a = owned(move x, c.env, mut pool)
     let from = a.data.at
     let to = from + a.data.len

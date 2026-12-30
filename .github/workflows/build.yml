@@ -1,0 +1,93 @@
+name: Build
+
+# A branch is built through its pull request, not twice. main is built on every merge.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # The gates of make check, side by side.
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [version lint test, release, guard, asan, tsan]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+      - run: make ${{ matrix.gate }}
+
+  # The reference reader opens the files our writer makes.
+  interop:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: make interop
+      - run: make random COUNT=5
+
+  # The benchmarks of the pull request against main, posted on it. It never blocks: the numbers of
+  # a shared runner are for information.
+  bench:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/blood
+
+      # The TPC-H and ClickBench files of the pinned release.
+      - name: Cache fixtures
+        uses: actions/cache@v6
+        with:
+          path: .cache/fixtures
+          key: bench-fixtures-${{ hashFiles('.vortex-version', 'scripts/fixtures.sh') }}
+
+      - run: make fixtures
+
+      - name: Benchmark main and the PR
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/main" "origin/$BASE_REF"
+          bench/pr.sh "$RUNNER_TEMP/main" > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # One comment per PR, edited by every run, found by the marker on its first line.
+      - name: Post on the PR
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- vortex-blood:bench -->"))) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            jq -n --rawfile body "$RUNNER_TEMP/comment.md" '{body: $body}' |
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" --input - > /dev/null
+          else
+            gh pr comment "$PR" --body-file "$RUNNER_TEMP/comment.md"
+          fi
+
+  # The required check of main. It must run even when a job fails: a skipped required check counts
+  # as passed.
+  build-status:
+    needs: [build, interop]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.build.result }}" = success && test "${{ needs.interop.result }}" = success

@@ -1,7 +1,9 @@
 """Prints a Markdown table of the medians that bench/run.sh measured."""
 
 import collections
+import datetime
 import json
+import os
 import re
 import statistics
 import sys
@@ -65,3 +67,16 @@ for case in dict.fromkeys(k[1] for k in sizes if k[0] == "blood"):
     print(f"| {case} | {b:,.0f} | {g:,.0f} | {r:,.0f} | {b / r:.3f} |")
 
 print("\nRows, by case:", {c: sorted(r) for c, r in rows.items() if "scan" in c}, file=sys.stderr)
+
+# The same medians on one line, for the history that CI keeps.
+cases = collections.defaultdict(dict)
+for who, case, threads in times:
+    cases[case].setdefault(str(threads), {})[who] = round(median(who, case, threads), 4)
+report = {
+    "commit": os.environ.get("GITHUB_SHA", ""),
+    "date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    "ms": cases,
+    "bytes": {f"{who} {case}": size for (who, case), size in sizes.items()},
+}
+with open(f"{out}/bench.json", "w") as f:
+    f.write(json.dumps(report) + "\n")

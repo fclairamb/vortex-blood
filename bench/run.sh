@@ -5,7 +5,7 @@
 #     bench/run.sh ../vortex-go [ROUNDS] [CORES]
 #
 # The data is in .cache/ of the vortex-go checkout: `make fixtures` there gets the files of the
-# reference, and its benchmarks write the 10M-row file the first time.
+# reference, and this script has its benchmarks write the 10M-row file the first time.
 set -eu
 go_repo=$(cd "$1" && pwd)
 rounds=${2:-3}
@@ -18,6 +18,9 @@ blood build --release -o build/vortex
 cargo build --release --quiet --manifest-path bench/rust/Cargo.toml --target-dir build/rust
 (cd "$go_repo" && go test -c -o "$OLDPWD/build/go.test" .)
 bin=$PWD/build/go.test
+export VORTEX_BENCH_ROWS=10000000
+[ -f "$go_repo/.cache/bench/gen16-$VORTEX_BENCH_ROWS.vortex" ] ||
+    (cd "$go_repo" && "$bin" -test.run '^$' -test.bench 'BenchmarkCases/gen16/open' -test.benchtime 1x >&2)
 log=$PWD/$out/go.txt
 for round in $(seq "$rounds"); do
     echo "round $round of $rounds" >&2

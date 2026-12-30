@@ -1,0 +1,111 @@
+name: Bench
+
+# Blood, Go and Rust on the same machine, on every merge to main: bench.json is appended to
+# history.jsonl on the bench-data branch. On a pull request that touches the benchmarks the job runs
+# without the push. It is never a required check.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'bench/**'
+      - '.github/workflows/bench.yml'
+  workflow_dispatch:
+
+# Two merges in a row push one after the other, the second on top of the first.
+concurrency:
+  group: bench-${{ github.event_name == 'push' && 'main' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bench:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # the push to bench-data
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+
+      # Renovate moves this version.
+      - name: Checkout vortex-go
+        uses: actions/checkout@v7
+        with:
+          repository: fclairamb/vortex-go
+          ref: v0.5.1
+          path: build/vortex-go
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+          cache-dependency-path: build/vortex-go/go.sum
+
+      - name: Setup rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      # The TPC-H and ClickBench files, and the 10 million rows that the Go benchmark writes.
+      - name: Cache the data
+        uses: actions/cache@v6
+        with:
+          path: build/vortex-go/.cache
+          key: bench-data-${{ hashFiles('build/vortex-go/.vortex-version', 'build/vortex-go/bench_test.go') }}
+
+      - run: make -C build/vortex-go fixtures
+
+      # The cache is saved before the benchmarks: a run that times out leaves it for the next one.
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            build/rust
+          key: bench-cargo-${{ runner.os }}-${{ hashFiles('bench/rust/**') }}
+
+      - name: Build the Rust harness
+        run: cargo build --release --manifest-path bench/rust/Cargo.toml --target-dir build/rust
+
+      - name: Save cargo cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            build/rust
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Benchmark
+        # bash with pipefail: without it, tee hides a failure.
+        shell: bash
+        run: |
+          bench/run.sh build/vortex-go 1 | tee "$RUNNER_TEMP/table.md"
+          cat "$RUNNER_TEMP/table.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bench.json
+          path: build/bench/bench.json
+          if-no-files-found: error
+
+      # One line per run, next to the latest bench.json, on an orphan branch: main needs a pull
+      # request for every commit, a results commit per merge would be noise.
+      - name: Append to bench-data
+        if: github.event_name != 'pull_request'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git ls-remote --exit-code --heads origin bench-data > /dev/null; then
+            git fetch origin bench-data
+            git worktree add "$RUNNER_TEMP/data" -B bench-data origin/bench-data
+          else
+            git worktree add --orphan -b bench-data "$RUNNER_TEMP/data"
+          fi
+          cd "$RUNNER_TEMP/data"
+          cat "$GITHUB_WORKSPACE/build/bench/bench.json" >> history.jsonl
+          cp "$GITHUB_WORKSPACE/build/bench/bench.json" bench.json
+          git add history.jsonl bench.json
+          git commit -m "bench: ${GITHUB_SHA}"
+          git push origin HEAD:bench-data

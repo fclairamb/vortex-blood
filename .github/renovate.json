@@ -1,0 +1,185 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The Blood version that package.blood pins. CI installs this one.",
+      "managerFilePatterns": [
+        "/^package\\.blood$/"
+      ],
+      "matchStrings": [
+        "toolchain: \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""
+      ],
+      "depNameTemplate": "blood",
+      "packageNameTemplate": "anomalyco/blood",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "The Vortex release this implementation follows: .vortex-version, from PyPI (the wheel is out before the Rust crates)",
+      "managerFilePatterns": [
+        "/^\\.vortex-version$/"
+      ],
+      "matchStrings": [
+        "^(?<currentValue>\\d+\\.\\d+\\.\\d+)\\s*$"
+      ],
+      "depNameTemplate": "vortex-data",
+      "datasourceTemplate": "pypi"
+    },
+    {
+      "customType": "regex",
+      "description": "The same release, named at the top of README.md: same depName, so it moves in the PR of .vortex-version. Renovate replaces the version globally within a match.",
+      "managerFilePatterns": [
+        "/^README\\.md$/"
+      ],
+      "matchStrings": [
+        "\\[(?<currentValue>\\d+\\.\\d+\\.\\d+)\\]\\(https://github\\.com/vortex-data/vortex/releases/tag/\\d+\\.\\d+\\.\\d+\\)"
+      ],
+      "depNameTemplate": "vortex-data",
+      "datasourceTemplate": "pypi"
+    },
+    {
+      "customType": "regex",
+      "description": "The vortex crate pinned by the Rust benchmark, from crates.io.",
+      "managerFilePatterns": [
+        "/^bench/rust/Cargo\\.toml$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)(?<depName>vortex)\\s*=\\s*\\{[^}]*version\\s*=\\s*\"=(?<currentValue>\\d+\\.\\d+\\.\\d+)\""
+      ],
+      "datasourceTemplate": "crate"
+    },
+    {
+      "customType": "regex",
+      "description": "The release of vortex-go that the benchmarks compare with.",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/bench\\.yml$/"
+      ],
+      "matchStrings": [
+        "repository: (?<depName>fclairamb/vortex-go)\\s+ref: (?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^(?<version>v\\d+\\.\\d+\\.\\d+)$"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "digest"
+      ],
+      "automerge": true,
+      "labels": [
+        "automerge"
+      ]
+    },
+    {
+      "description": "Blood has no backward compatibility before 1.0: an update that needs work leaves CI red. The autopilot label hands it to the agent.",
+      "matchPackageNames": [
+        "anomalyco/blood"
+      ],
+      "labels": [
+        "automerge",
+        "autopilot"
+      ],
+      "prBodyNotes": [
+        "When CI is red, the release has an `UPGRADE.md`, and `blood guide upgrading` has the procedure."
+      ]
+    },
+    {
+      "description": "GitHub Actions and runners, everything but majors, in one PR.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "digest"
+      ],
+      "groupName": "github-actions (non-major)"
+    },
+    {
+      "description": "GitHub Actions and runners, majors, in one PR.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": "github-actions"
+    },
+    {
+      "description": "A new Vortex release is work to do, not only a version to merge. The autopilot label hands it to the agent, the automerge label merges it once CI is green. Renovate itself does not merge it (automerge: false).",
+      "matchDatasources": [
+        "pypi"
+      ],
+      "matchPackageNames": [
+        "vortex-data"
+      ],
+      "sourceUrl": "https://github.com/vortex-data/vortex",
+      "automerge": false,
+      "labels": [
+        "automerge",
+        "autopilot",
+        "autorelease"
+      ],
+      "commitMessageTopic": "the Vortex format",
+      "prBodyNotes": [
+        "This PR only changes `.vortex-version` and the release named in the README. CI stays red until the fixtures and the Blood code follow upstream `{{{currentVersion}}}` to `{{{newVersion}}}`. The procedure is in [docs/upstream-update.md](../blob/main/docs/upstream-update.md)."
+      ]
+    },
+    {
+      "description": "The version of this library follows the one of vortex-data, through release-please: a minor there is a feat here, a patch there is a fix here.",
+      "matchDatasources": [
+        "pypi"
+      ],
+      "matchPackageNames": [
+        "vortex-data"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor"
+      ],
+      "semanticCommitType": "feat"
+    },
+    {
+      "description": "See the rule above.",
+      "matchDatasources": [
+        "pypi"
+      ],
+      "matchPackageNames": [
+        "vortex-data"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "semanticCommitType": "fix"
+    },
+    {
+      "description": "The benchmark is not a part of the library: its updates make no release.",
+      "matchFileNames": [
+        "bench/**",
+        ".github/**"
+      ],
+      "semanticCommitType": "chore"
+    },
+    {
+      "description": "The regex manager above moves the vortex crate, never the cargo manager.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "vortex",
+        "/^vortex-/"
+      ],
+      "enabled": false
+    }
+  ]
+}
