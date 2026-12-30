@@ -1,0 +1,437 @@
+namespace vortex
+
+/// What to read: columns by name (all of them when there is none), rows `start..end`, and the
+/// filters that a row must all pass. `threads` is 0 for one per core.
+pub struct Query {
+    columns: Vec<str> = [],
+    start: u64 = 0,
+    end: u64 = 0xffff_ffff_ffff_ffff,
+    filters: Vec<Filter> = [],
+    threads: u64 = 0,
+}
+
+/// Some rows. The columns are the ones of the query, in its order. They are only valid during
+/// the call: their buffers are used again for the next rows.
+@derive(Copy)
+pub struct Batch { rows: u64, cols: [Arr], env: Env }
+
+/// What receives the rows of a scan. This is a trait because Blood 0.0.26 cannot call a closure
+/// inside a `scope`, where the threads run.
+pub trait Sink { fn batch(mut s: Self, b: Batch) }
+
+/// Rows of one column that are stored together: rows `lo..lo + cnt` of the layout at `at`,
+/// which are the rows of the file from `start`.
+@derive(Copy)
+pub struct Unit { col: u64, at: u64, depth: u64, start: u64, lo: u64, cnt: u64, dict: Option<u64>, codes: PType, nullable: bool }
+
+@derive(Copy)
+pub struct DictAt { col: u64, at: u64, depth: u64 }
+
+pub struct Plan { units: Vec<Unit> = [], dicts: Vec<DictAt> = [], budget: u64 }
+
+/// Adds the units of column `u.col` that have rows of `lo..hi`. `l` starts at row `start`.
+pub fn Plan.add(mut p: Plan, f: File, l: Layout, t: DType, u: Unit, start: u64, lo: u64, hi: u64) fails { Error } {
+    if l.rows == 0 || start >= hi || start + l.rows <= lo { return }
+    if p.budget == 0 { fail bad("a layout that repeats itself") }
+    p.budget -= 1
+    match l.enc {
+        .Chunked => {
+            let at = start
+            for i in 0..l.kids.n {
+                let k = f.kid(l, i)?
+                p.add(f, k, t, u, at, lo, hi)?
+                at += k.rows
+                if at > start + l.rows { break }
+            }
+            if at != start + l.rows { fail bad("chunks that do not have the ${l.rows} rows of their parent") }
+        },
+        .Zoned | .Stats => p.add(f, f.same_rows(l, 0)?, t, u, start, lo, hi)?,
+        .Dict if u.dict is .None => {
+            let v = f.kid(l, 0)?
+            let c = code_type(l, t)?
+            let w = u
+            w.dict = .Some(p.dicts.len())
+            w.codes = c.ptype
+            w.nullable = c.nullable
+            p.dicts.push(DictAt { col: u.col, at: v.at, depth: v.depth })
+            p.add(f, f.same_rows(l, 1)?, c, w, start, lo, hi)?
+        },
+        _ => {
+            let w = u
+            w.at = l.at
+            w.depth = l.depth
+            w.start = std.num.max(start, lo)
+            w.lo = w.start - start
+            w.cnt = std.num.min(start + l.rows, hi) - w.start
+            p.units.push(w)
+        },
+    }
+}
+
+priv const WHOLE: u64 = 0xffff_ffff
+
+/// The units of a column. When the root is not a struct layout each unit is a table, that is
+/// read for one of its columns.
+pub fn Plan.column(mut p: Plan, f: File, col: u64, lo: u64, hi: u64) -> Units fails { Error } {
+    let from = p.units.len()
+    let root = f.root()?
+    let u = Unit { col, at: 0, depth: 0, start: 0, lo: 0, cnt: 0, dict: .None, codes: PType.U8, nullable: false }
+    if root.enc == LayoutEnc.Struct {
+        p.add(f, f.field(root, f.schema, col)?, f.schema.kids[col], u, 0, lo, hi)?
+    } else {
+        // The dictionaries of a table are not shared: `read` decodes them.
+        u.dict = .Some(WHOLE)
+        p.add(f, root, f.schema, u, 0, lo, hi)?
+    }
+    Units { from, to: p.units.len() }
+}
+
+@derive(Copy)
+pub struct Units { from: u64, to: u64 }
+
+/// Reads rows `lo..lo + cnt` of a unit.
+priv fn read_unit(f: File, dicts: [Arr], u: Unit, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    let l = f.layout_at(u.at, u.depth)?
+    let t = f.schema.kids[u.col]
+    let .Some(d) = u.dict else { return f.read(dicts, l, t, u.lo + lo, cnt, mut pool)? }
+    if d == WHOLE {
+        let all = f.read(dicts, l, f.schema, u.lo + lo, cnt, mut pool)?
+        return std.mem.replace(mut all.kids[u.col], Arr { kind: Kind.Null, len: 0 })
+    }
+    let codes = f.read(dicts, l, DType { kind: Kind.Prim, ptype: u.codes, nullable: u.nullable }, u.lo + lo, cnt, mut pool)?
+    gather(dicts[d], move codes, Env { file: f.bytes, dicts }, .Some(d), mut pool)?
+}
+
+/// Reads only some rows of a unit, or nothing when they cannot be decoded one by one.
+priv fn read_rows(f: File, dicts: [Arr], u: Unit, sel: [u64], mut pool: Pool) -> Option<Arr> fails { Error } {
+    let l = f.layout_at(u.at, u.depth)?
+    let env = Env { file: f.bytes, dicts }
+    if l.enc != LayoutEnc.Flat { return .None }
+    let .Some(d) = u.dict else { return f.read_flat(env, l, f.schema.kids[u.col], 0, 0, sel, mut pool)? }
+    if d == WHOLE { return .None }
+    let ct = DType { kind: Kind.Prim, ptype: u.codes, nullable: u.nullable }
+    let .Some(codes) = f.read_flat(env, l, ct, 0, 0, sel, mut pool)? else { return .None }
+    .Some(gather(dicts[d], move codes, env, .Some(d), mut pool)?)
+}
+
+/// A piece of the work of a scan. Without filters it is a unit. With filters it is rows of the
+/// file, and the result has every column.
+@derive(Copy)
+pub struct Piece { unit: u64, start: u64, end: u64 }
+
+pub struct Work { plan: Plan, cols: Vec<u64>, units: Vec<Units>, preds: Vec<Pred>, pred_units: Vec<Units>, pieces: Vec<Piece> }
+
+pub struct Made { rows: u64, cols: Vec<Arr> }
+
+pub fn Work.run(w: Work, f: File, dicts: [Arr], i: u64, mut pool: Pool) -> Made fails { Error } {
+    let p = w.pieces[i]
+    if w.preds.len() == 0 {
+        let u = w.plan.units[p.unit]
+        return Made { rows: u.cnt, cols: [read_unit(f, dicts, u, 0, u.cnt, mut pool)?] }
+    }
+    let env = Env { file: f.bytes, dicts }
+    let n = p.end - p.start
+    let mask = pool.take(n)
+    std.slice.fill(mut mask[0..n], 1)
+    for k in 0..w.preds.len() {
+        let us = w.pred_units[k]
+        for x in us.from..us.to {
+            let u = w.plan.units[x]
+            let from = std.num.max(u.start, p.start)
+            let to = std.num.min(u.start + u.cnt, p.end)
+            if from >= to { continue }
+            let a = read_unit(f, dicts, u, from - u.start, to - from, mut pool)?
+            w.preds[k].apply(a, env, mut mask[from - p.start..to - p.start])
+            pool.give(move a)
+        }
+    }
+    let rows = selected(mask, n, mut pool)
+    pool.give_bytes(move mask)
+    let out = Made { rows: rows.n, cols: [] }
+    if rows.n > 0 {
+        for k in 0..w.cols.len() { out.cols.push(w.pick(f, dicts, w.units[k], p, rows, mut pool)?) }
+    }
+    let Rows { idx, .. } = move rows
+    pool.give_words(move idx)
+    out
+}
+
+/// Rows are decoded one by one when fewer than one in this many is kept.
+priv const SPARSE: u64 = 8
+
+/// The values of a column for the rows of a piece that passed the filters.
+pub fn Work.pick(w: Work, f: File, dicts: [Arr], us: Units, p: Piece, rows: Rows, mut pool: Pool) -> Arr fails { Error } {
+    let env = Env { file: f.bytes, dicts }
+    let parts: Vec<Arr> = []
+    let k: u64 = 0
+    for x in us.from..us.to {
+        let u = w.plan.units[x]
+        let from = std.num.max(u.start, p.start)
+        let to = std.num.min(u.start + u.cnt, p.end)
+        if from >= to { continue }
+        let first = k
+        while k < rows.n && rows.idx[k] < to - p.start { k += 1 }
+        if first == k { continue }
+        // Only the rows from the first one that is kept to the last one are read.
+        let lo = p.start + rows.idx[first]
+        let hi = p.start + rows.idx[k - 1] + 1
+        if (k - first) * SPARSE <= hi - lo {
+            let sel = pool.words(k - first)
+            for i in first..k { sel[i - first] = p.start + rows.idx[i] - u.start + u.lo }
+            let some = read_rows(f, dicts, u, sel[0..k - first], mut pool)?
+            pool.give_words(move sel)
+            if move some is .Some(a) {
+                parts.push(move a)
+                continue
+            }
+        }
+        let a = read_unit(f, dicts, u, lo - u.start, hi - lo, mut pool)?
+        if k - first == hi - lo {
+            parts.push(move a)
+            continue
+        }
+        let idx = pool.words(k - first)
+        for i in first..k { idx[i - first] = p.start + rows.idx[i] - lo }
+        parts.push(take(a, env, idx[0..k - first], mut pool)?)
+        pool.give_words(move idx)
+        pool.give(move a)
+    }
+    concat(move parts, empty_arr(f.schema.kids[us_col(w, us)]), env, mut pool)?
+}
+
+priv fn us_col(w: Work, us: Units) -> u64 { w.plan.units[us.from].col }
+
+/// A piece is at most this many rows, so that a big chunk is read by several threads.
+priv const PIECE_ROWS: u64 = 1 << 17
+
+priv fn plan(f: File, q: Query, mut pool: Pool) -> Work fails { Error } {
+    let hi = std.num.min(q.end, f.rows)
+    let lo = std.num.min(q.start, hi)
+    let w = Work { plan: Plan { budget: f.layout.len() }, cols: [], units: [], preds: [], pred_units: [], pieces: [] }
+    for name in q.columns {
+        let .Some(i) = f.schema.field(name) else { fail Error.Usage { msg: "no column $name" } }
+        w.cols.push(i)
+    }
+    if q.columns.len() == 0 { for i in 0..f.schema.kids.len() { w.cols.push(i) } }
+    for c in w.cols { w.units.push(w.plan.column(f, c, lo, hi)?) }
+    if q.filters.len() == 0 {
+        for i in 0..w.plan.units.len() {
+            let u = w.plan.units[i]
+            w.pieces.push(Piece { unit: i, start: u.start, end: u.start + u.cnt })
+        }
+        // The consumer needs the units in the order of their first rows.
+        w.pieces.sort_by_key { p => p.start }
+        return w
+    }
+    let skip: Vec<Gap> = []
+    let root = f.root()?
+    for x in q.filters {
+        let p = Pred.of(f, x)?
+        // A filter on a column that is also returned uses the same units.
+        let same: Option<u64> = .None
+        for k in 0..w.cols.len() { if w.cols[k] == p.col { same = .Some(k) } }
+        w.pred_units.push(if same is .Some(k) { w.units[k] } else { w.plan.column(f, p.col, lo, hi)? })
+        if root.enc == LayoutEnc.Struct { gaps(f, f.field(root, f.schema, p.col)?, f.schema.kids[p.col], p, 0, lo, hi, mut pool, mut skip) }
+        w.preds.push(move p)
+    }
+    skip.sort_by_key { g => g.start }
+    let us = w.pred_units[0]
+    let g: u64 = 0
+    for x in us.from..us.to {
+        let u = w.plan.units[x]
+        let start = u.start
+        while start < u.start + u.cnt {
+            let end = std.num.min((start / PIECE_ROWS + 1) * PIECE_ROWS, u.start + u.cnt)
+            let next = end
+            // Leaves out the rows at both ends that no filter can accept.
+            while g < skip.len() && skip[g].start <= start {
+                start = std.num.max(start, skip[g].end)
+                g += 1
+            }
+            let last = skip.len()
+            while last > g && skip[last - 1].start >= start && end > start {
+                last -= 1
+                if skip[last].start < end && skip[last].end >= end { end = skip[last].start }
+            }
+            if start < end { w.pieces.push(Piece { unit: x, start, end }) }
+            start = std.num.max(start, next)
+        }
+    }
+    w
+}
+
+/// Reads the rows of the query, and gives each batch to `on`, in the order of the file.
+pub fn File.scan<S: Sink>(f: File, q: Query, mut on: S) needs { std.tasks.Tasks } fails { Error } {
+    let pool = Pool {}
+    let w = plan(f, q, mut pool)?
+    let dicts: Vec<Arr> = []
+    for d in w.plan.dicts {
+        let l = f.layout_at(d.at, d.depth)?
+        dicts.push(f.read([], l, f.schema.kids[d.col], 0, l.rows, mut pool)?)
+    }
+    let width = if q.threads == 0 { std.tasks.Tasks.width() } else { q.threads }
+    let n = w.pieces.len()
+    let out = Output { next: [], held: [], left: [], done: [], pos: 0, end: 0, free: [] }
+    out.start(w, f.rows)
+    if width <= 1 || n <= 1 {
+        for i in 0..n {
+            let m = w.run(f, dicts, i, mut pool)?
+            out.add(w, i, move m)
+            out.emit(w, Env { file: f.bytes, dicts }, mut on)
+            while out.free.try_pop() is .Some(a) { pool.give(move a) }
+        }
+        return
+    }
+    scan_with(f, w, dicts, move out, std.num.min(width, n), mut on)?
+}
+
+/// Runs the pieces of a scan on `width` threads. The caller's thread gives out the rows.
+priv fn scan_with<S: Sink>(f: File, w: Work, dicts: [Arr], move out: Output, width: u64, mut on: S) needs { std.tasks.Tasks } fails { Error } {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(0)
+    let done: std.sync.Channel<Done> = std.sync.Channel.new<Done>(0)
+    let failed: Option<Error> = .None
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _k in 0..width { tasks.push_linear(fork { worker(f, w, dicts, jobs, done) }) }
+        failed = drive(w, Env { file: f.bytes, dicts }, mut out, width, jobs, done, mut on)
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    if move failed is .Some(e) { fail move e }
+}
+
+/// Gives the pieces to the threads, and the rows to `on`. Closes `jobs`, so that the threads
+/// end, and returns the first error.
+priv fn drive<S: Sink>(
+    w: Work, env: Env, mut out: Output, width: u64, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, mut on: S,
+) -> Option<Error> {
+    let n = w.pieces.len()
+    let failed: Option<Error> = .None
+    // Work goes out in order, and only this far ahead of the rows that are given out.
+    let ahead = 2 * width + if w.preds.len() == 0 { w.cols.len() } else { 0 }
+    let sent: u64 = 0
+    let got: u64 = 0
+    while got < n && failed is .None {
+        while sent < n && (sent < out.used + ahead || w.pieces[sent].start <= out.pos) {
+            // The buffers go back to the threads a few at a time, so that each one has some.
+            let free: Vec<Arr> = []
+            for _k in 0..2 { if out.free.try_pop() is .Some(a) { free.push(move a) } }
+            let _ = jobs.send(move Job { piece: sent, free: move free })
+            sent += 1
+        }
+        let d = done.recv() ?? Done { piece: 0, res: .Err(bad("the threads of a scan ended")) }
+        got += 1
+        let Done { piece, res } = move d
+        match move res {
+            .Ok(m) => { out.add(w, piece, move m) },
+            .Err(e) => { failed = .Some(move e) },
+        }
+        if failed is .None { out.emit(w, env, mut on) }
+    }
+    std.sync.Channel.close(jobs)
+    // Results that nobody reads must not block the threads.
+    while got < sent {
+        let _ = done.recv() ?? Done { piece: 0, res: .Err(bad("")) }
+        got += 1
+    }
+    failed
+}
+
+pub struct Job { piece: u64, free: Vec<Arr> }
+
+pub struct Done { piece: u64, res: Result<Made, Error> }
+
+priv fn worker(f: File, w: Work, dicts: [Arr], jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) {
+    let pool = Pool {}
+    while true {
+        let j = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => { return } }
+        let Job { piece, free } = move j
+        for a in move free { pool.give(move a) }
+        let res = try w.run(f, dicts, piece, mut pool)
+        let _ = done.send(move Done { piece, res: move res })
+    }
+}
+
+/// Puts the pieces back in order, and cuts them in batches. Columns are not stored in chunks
+/// of the same rows, so a batch ends where the chunk of a column ends.
+pub struct Output {
+    /// Without filters, the next unit of each column. With filters, the next piece.
+    next: Vec<u64>,
+    /// The rows being given out: one array per column, and how many of its rows are left.
+    held: Vec<Arr>,
+    left: Vec<u64>,
+    /// The pieces that are ready before their turn.
+    done: Vec<Option<Made>>,
+    pos: u64,
+    end: u64,
+    /// How many pieces have been given out.
+    used: u64 = 0,
+    /// Arrays nobody uses any more.
+    free: Vec<Arr>,
+}
+
+pub fn Output.start(mut o: Output, w: Work, rows: u64) {
+    let slots = if w.preds.len() == 0 { w.plan.units.len() } else { w.pieces.len() }
+    for _i in 0..slots { o.done.push(.None) }
+    if w.preds.len() > 0 {
+        o.next = [0]
+        o.end = rows
+        return
+    }
+    for u in w.units {
+        o.next.push(u.from)
+        o.held.push(Arr { kind: Kind.Null, len: 0 })
+        o.left.push(0)
+        if u.to > u.from {
+            o.pos = w.plan.units[u.from].start
+            o.end = w.plan.units[u.to - 1].start + w.plan.units[u.to - 1].cnt
+        }
+    }
+}
+
+pub fn Output.add(mut o: Output, w: Work, piece: u64, move m: Made) {
+    let i = if w.preds.len() == 0 { w.pieces[piece].unit } else { piece }
+    o.done[i] = .Some(move m)
+}
+
+/// Gives out the rows that are ready.
+pub fn Output.emit<S: Sink>(mut o: Output, w: Work, env: Env, mut on: S) {
+    if w.preds.len() > 0 {
+        while o.next[0] < o.done.len() {
+            let .Some(m) = std.mem.replace(mut o.done[o.next[0]], .None) else { return }
+            o.next[0] += 1
+            o.used += 1
+            if o.next[0] < w.pieces.len() { o.pos = w.pieces[o.next[0]].start }
+            let Made { rows, cols } = move m
+            if rows > 0 { on.batch(Batch { rows, cols, env }) }
+            for a in move cols { o.free.push(move a) }
+        }
+        return
+    }
+    while o.pos < o.end {
+        let n = o.end - o.pos
+        for c in 0..o.held.len() {
+            if o.left[c] == 0 {
+                let .Some(m) = std.mem.replace(mut o.done[o.next[c]], .None) else { return }
+                o.next[c] += 1
+                o.used += 1
+                let Made { rows, cols } = move m
+                o.left[c] = rows
+                for a in move cols {
+                    a.len = 0
+                    o.free.push(std.mem.replace(mut o.held[c], move a))
+                }
+            }
+            n = std.num.min(n, o.left[c])
+        }
+        for c in 0..o.held.len() {
+            // `len` is how many rows the last batch had.
+            let last = o.held[c].len
+            o.held[c].slice(last, n)
+            o.left[c] -= n
+        }
+        on.batch(Batch { rows: n, cols: o.held, env })
+        o.pos += n
+    }
+}

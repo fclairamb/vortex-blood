@@ -1,0 +1,217 @@
+namespace vortex
+
+priv const TRAILER: u64 = 8
+
+/// The most rows a flat layout can have: a few bytes can claim any number of rows.
+priv const MAX_FLAT_ROWS: u64 = 1 << 24
+
+priv const MAX_LAYOUT_DEPTH: u64 = 64
+
+@derive(Copy)
+pub struct Segment { at: u64, len: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum LayoutEnc { Flat, Struct, Chunked, Zoned, Stats, Dict, Unknown }
+
+/// An open file. It reads the bytes it was opened with, which are usually a mapped file.
+pub struct File {
+    bytes: [u8],
+    rows: u64,
+    schema: DType,
+    segments: Vec<Segment>,
+    ids: Vec<str>,
+    encs: Vec<Enc>,
+    layout_ids: Vec<str>,
+    layout_encs: Vec<LayoutEnc>,
+    layout: [u8],
+}
+
+/// A segment of the postscript, which must be before it.
+priv fn part(b: [u8], ps: Table, i: u64, what: str, end: u64) -> [u8] from { b } fails { Error } {
+    if !ps.has(i) { fail unsupported("a file without a $what segment") }
+    let s = ps.table(i)?
+    let at = s.u64(0)?
+    let len = s.u32(1)?
+    if s.has(3) { if s.table(3)?.u8(0)? != 0 { fail unsupported("a compressed $what segment") } }
+    if at < 4 || at > end || len > end - at { fail bad("the $what segment is outside the file body") }
+    b[at..at + len]
+}
+
+pub fn File.open(b: [u8]) -> File from { b } fails { Error } {
+    let size = b.len()
+    if size < 4 + TRAILER || b[0..4] != b"VTXF" || b[size - 4..size] != b"VTXF" { fail bad("not a Vortex file") }
+    let version = std.bytes.load_u16_le(b, size - TRAILER)
+    if version != 1 { fail unsupported("version $version of the format") }
+    let n = std.bytes.load_u16_le(b, size - TRAILER + 2).to_u64()
+    if n > size - TRAILER - 4 { fail bad("a postscript of $n bytes in a file of $size") }
+    let end = size - TRAILER - n
+    let ps = Table.root(b[end..end + n])?
+    let footer = Table.root(part(b, ps, 3, "footer", end)?)?
+    let layout = part(b, ps, 1, "layout", end)?
+    let types = part(b, ps, 0, "dtype", end)?
+    let budget = types.len() / 4
+    let schema = DType.read(Table.root(types)?, 0, mut budget)?
+    if schema.kind != Kind.Struct { fail bad("the root type is ${schema.kind}, want a struct") }
+    let f = File {
+        bytes: b, rows: 0, schema: move schema, segments: [], ids: names_of(footer, 0)?, encs: [],
+        layout_ids: names_of(footer, 1)?, layout_encs: [], layout,
+    }
+    for id in f.ids { f.encs.push(Enc.of(id)) }
+    for id in f.layout_ids {
+        f.layout_encs.push(match id {
+            "vortex.flat" => .Flat,
+            "vortex.struct" => .Struct,
+            "vortex.chunked" => .Chunked,
+            "vortex.zoned" => .Zoned,
+            "vortex.stats" => .Stats,
+            "vortex.dict" => .Dict,
+            _ => .Unknown,
+        })
+    }
+    let segs = footer.vector(2, 16)?
+    f.segments.reserve(segs.n)
+    let prev: u64 = 0
+    for i in 0..segs.n {
+        let p = segs.at + 16 * i
+        let at = std.bytes.load_u64_le(segs.b, p)
+        let len = std.bytes.load_u32_le(segs.b, p + 8).to_u64()
+        if at < prev || at > size || len > size - at { fail bad("segment $i is out of order, or past the end of the file") }
+        prev = at
+        f.segments.push(Segment { at, len })
+    }
+    f.rows = Table.root(layout)?.u64(1)?
+    if f.rows > MAX_COUNT { fail bad("a file of ${f.rows} rows") }
+    f
+}
+
+/// The ids in a list of `{id}` tables.
+priv fn names_of(t: Table, i: u64) -> Vec<str> fails { Error } {
+    let list = t.vector(i, 4)?
+    let out: Vec<str> = Vec.with_capacity(list.n)
+    for k in 0..list.n {
+        let w = list.table(k)?
+        out.push(w.text(0)?)
+    }
+    out
+}
+
+/// One node of the tree of layouts. `at` is where its table is.
+@derive(Copy)
+pub struct Layout { at: u64, enc: LayoutEnc, rows: u64, meta: [u8], kids: Vector, segs: Vector, depth: u64 }
+
+pub fn File.layout_at(f: File, at: u64, depth: u64) -> Layout from { f } fails { Error } {
+    if depth > MAX_LAYOUT_DEPTH { fail bad("layouts nested deeper than $MAX_LAYOUT_DEPTH") }
+    let t = Table.open(f.layout, at)?
+    let e = t.u16(0)?
+    if e >= f.layout_encs.len() { fail bad("layout encoding $e, the footer has ${f.layout_encs.len()}") }
+    let rows = t.u64(1)?
+    if rows > MAX_COUNT { fail bad("a layout of $rows rows") }
+    if f.layout_encs[e] == LayoutEnc.Unknown { fail unsupported("layout ${f.layout_ids[e]}") }
+    // The views must come from the file, not from `t`, which ends here.
+    let m = t.vector(2, 1)?
+    let k = t.vector(3, 4)?
+    let s = t.vector(4, 4)?
+    Layout {
+        at, enc: f.layout_encs[e], rows, depth, meta: f.layout[m.at..m.at + m.n],
+        kids: Vector { b: f.layout, at: k.at, n: k.n }, segs: Vector { b: f.layout, at: s.at, n: s.n },
+    }
+}
+
+pub fn File.root(f: File) -> Layout from { f } fails { Error } { f.layout_at(fb_u32(f.layout, 0)?, 0)? }
+
+pub fn File.kid(f: File, l: Layout, i: u64) -> Layout from { f } fails { Error } {
+    if i >= l.kids.n { fail bad("layout child $i is missing, there are ${l.kids.n}") }
+    f.layout_at(l.kids.ref_at(i), l.depth + 1)?
+}
+
+/// The layout of field `i` of a struct.
+pub fn File.field(f: File, l: Layout, t: DType, i: u64) -> Layout from { f } fails { Error } {
+    let first: u64 = if t.nullable { 1 } else { 0 }
+    if l.enc != LayoutEnc.Struct || t.kind != Kind.Struct { fail bad("a ${l.enc} layout for the type ${t.kind}") }
+    if l.kids.n != first + t.kids.len() { fail bad("a struct layout of ${l.kids.n} children for ${t.kids.len()} fields") }
+    let k = f.kid(l, first + i)?
+    if k.rows != l.rows { fail bad("a field of ${k.rows} rows in a struct of ${l.rows}") }
+    k
+}
+
+/// The data of a zoned layout, or the codes of a dictionary: child `i` of 2, with all the rows.
+pub fn File.same_rows(f: File, l: Layout, i: u64) -> Layout from { f } fails { Error } {
+    if l.kids.n != 2 { fail bad("a ${l.enc} layout of ${l.kids.n} children, want 2") }
+    let k = f.kid(l, i)?
+    if k.rows != l.rows { fail bad("a ${l.enc} layout of ${l.rows} rows, its child has ${k.rows}") }
+    k
+}
+
+/// The type of the codes of a dictionary layout.
+priv fn code_type(l: Layout, t: DType) -> DType fails { Error } {
+    let m = Msg.read(l.meta)?
+    DType { kind: Kind.Prim, ptype: m.int_type(1)?, nullable: if m.has_num(2) { m.num[2] != 0 } else { t.nullable } }
+}
+
+/// Decodes rows of a flat layout: see `decode_segment`.
+pub fn File.read_flat(f: File, env: Env, l: Layout, t: DType, lo: u64, cnt: u64, sel: [u64], mut pool: Pool) -> Option<Arr> fails { Error } {
+    if l.segs.n != 1 || l.kids.n != 0 { fail bad("a flat layout of ${l.segs.n} segments and ${l.kids.n} children") }
+    if l.rows > MAX_FLAT_ROWS { fail bad("a flat layout of ${l.rows} rows") }
+    let s = l.segs.u32(0)
+    if s >= f.segments.len() { fail bad("segment $s, the footer has ${f.segments.len()}") }
+    let seg = f.segments[s]
+    let limit = (1u64 << 20) + 64 * (f.bytes.len() + l.rows)
+    decode_segment(env, f.ids, f.encs, seg.at, seg.len, t, l.rows, lo, cnt, limit, sel, mut pool)?
+}
+
+/// Decodes `cnt` rows from `lo` of a layout. `dicts` are the dictionaries of the scan.
+pub fn File.read(f: File, dicts: [Arr], l: Layout, t: DType, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    let env = Env { file: f.bytes, dicts }
+    match l.enc {
+        .Flat => {
+            let .Some(a) = f.read_flat(env, l, t, lo, cnt, [], mut pool)? else { fail bad("no array") }
+            a
+        },
+        .Zoned | .Stats => f.read(dicts, f.same_rows(l, 0)?, t, lo, cnt, mut pool)?,
+        .Chunked => {
+            let parts: Vec<Arr> = []
+            let start: u64 = 0
+            for i in 0..l.kids.n {
+                let k = f.kid(l, i)?
+                let from = std.num.max(start, lo)
+                let to = std.num.min(start + k.rows, lo + cnt)
+                if from < to { parts.push(f.read(dicts, k, t, from - start, to - from, mut pool)?) }
+                start += k.rows
+                if start > l.rows { break }
+            }
+            if start != l.rows { fail bad("chunks that do not have the ${l.rows} rows of their parent") }
+            concat(move parts, empty_arr(t), env, mut pool)?
+        },
+        .Dict => {
+            let codes = f.read(dicts, f.same_rows(l, 1)?, code_type(l, t)?, lo, cnt, mut pool)?
+            let v = f.kid(l, 0)?
+            let values = f.read(dicts, v, t, 0, v.rows, mut pool)?
+            gather_owned(move values, move codes, env, mut pool)?
+        },
+        .Struct => {
+            let a = Arr { kind: Kind.Struct, len: cnt }
+            for i in 0..t.kids.len() { a.kids.push(f.read(dicts, f.field(l, t, i)?, t.kids[i], lo, cnt, mut pool)?) }
+            if t.nullable {
+                let k = f.kid(l, 0)?
+                if k.rows != l.rows { fail bad("a validity of ${k.rows} rows for ${l.rows}") }
+                let Arr { data, off, .. } = f.read(dicts, k, DType { kind: Kind.Bool }, lo, cnt, mut pool)?
+                a.nulls = true
+                a.valid = move data
+                a.voff = off
+            }
+            a
+        },
+        .Unknown => fail unsupported("an unknown layout"),
+    }
+}
+
+/// Maps the file at `path`, opens it, and gives it to `on`.
+pub fn with_file(path: str, on: File -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+    let m = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { e => { fail Error.Io { msg: "$path: $e" } } }
+    let r = try {
+        let f = File.open(m.view_of())?
+        on(f)?
+    }
+    let _ = try std.ReadMap.close(move m)
+    r?
+}

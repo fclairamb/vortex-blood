@@ -1,0 +1,433 @@
+/// The decoder of pcodec, in the wrapped form Vortex stores: a header, then the metadata of
+/// each chunk, then its pages.
+namespace vortex
+
+priv const PCO_MAX_CHUNK: u64 = 1 << 18
+
+/// Reads bits from the lowest one. Reading past the end gives zeros and sets `short`.
+pub struct BitReader { b: [u8], pos: u64, short: bool = false }
+
+@overflow(wrap)
+pub fn BitReader.read(mut r: BitReader, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if n > r.b.len() * 8 - r.pos {
+        r.short = true
+        r.pos = r.b.len() * 8
+        return 0
+    }
+    let i = r.pos >> 3
+    let sh = r.pos & 7
+    let v: u64 = 0
+    if i + 8 <= r.b.len() {
+        v = std.bytes.load_u64_le(r.b, i)
+    } else {
+        let k: u64 = 0
+        while i + k < r.b.len() {
+            v = v | (r.b[i + k].to_u64() << (8 * k))
+            k += 1
+        }
+    }
+    v = v >> sh
+    if n > 64 - sh { v = v | (r.b[i + 8].to_u64() << (64 - sh)) }
+    r.pos += n
+    v & low_mask(n)
+}
+
+pub fn BitReader.left(r: BitReader) -> u64 { r.b.len() * 8 - r.pos }
+
+pub fn BitReader.align(mut r: BitReader) fails { Error } {
+    if r.read((8 - (r.pos & 7)) & 7) != 0 { fail bad("pco: bits set in the padding") }
+    if r.short { fail bad("pco: the input is cut") }
+}
+
+/// The bins of one latent variable, as a tANS table: for each state, the next one without its
+/// low bits, how many bits those are, and the bin.
+pub struct Latent { bits: u64, log: u64, bins: u64, next: Vec<u32>, take: Vec<u8>, extra: Vec<u8>, low: Vec<u64>, lows: Vec<u64> }
+
+@overflow(wrap)
+pub fn Latent.read(mut r: BitReader, bits: u64) -> Latent fails { Error } {
+    let log = r.read(4)
+    let bins = r.read(15)
+    if r.short { fail bad("pco: the input is cut") }
+    let size = 1u64 << log
+    if log > 14 || size < bins || (bins == 1 && log > 0) { fail bad("pco: $bins bins in a table of 2^$log") }
+    let v = Latent { bits, log, bins, next: Vec.filled(size, 0), take: Vec.filled(size, 0), extra: Vec.filled(size, 0), low: Vec.filled(size, 0), lows: [] }
+    let weights: Vec<u64> = []
+    let extra: Vec<u8> = []
+    let sum: u64 = 0
+    let width = 64 - std.u64.leading_zeros(bits)
+    for _i in 0..bins {
+        let w = r.read(log) + 1
+        sum += w
+        weights.push(w)
+        v.lows.push(r.read(bits))
+        let e = r.read(width)
+        if r.short || e > bits { fail bad("pco: a bin of $e bits") }
+        extra.push(e.to_u8())
+    }
+    if bins == 0 {
+        weights.push(1)
+        sum = 1
+    }
+    if sum != size { fail bad("pco: weights of $sum for a table of $size") }
+    let symbols: Vec<u64> = Vec.filled(size, 0)
+    let stride = 3 * size / 5
+    if stride % 2 == 0 { stride += 1 }
+    let step: u64 = 0
+    for s in 0..weights.len() {
+        for _k in 0..weights[s] {
+            symbols[(stride * step) & (size - 1)] = s
+            step += 1
+        }
+    }
+    for state in 0..size {
+        let s = symbols[state]
+        let base = weights[s]
+        let take = std.u64.leading_zeros(base) - std.u64.leading_zeros(size)
+        v.next[state] = ((base << take) - size).to_u32()
+        v.take[state] = take.to_u8()
+        if s < bins {
+            v.extra[state] = extra[s]
+            v.low[state] = v.lows[s]
+        }
+        weights[s] = base + 1
+    }
+    v
+}
+
+@derive(Copy, Eq)
+pub enum PcoMode { Classic, IntMult, FloatMult, FloatQuant, Dict }
+
+@derive(Copy, Eq)
+pub enum PcoDelta { None, Consecutive, Lookback, Conv }
+
+pub struct PcoChunk {
+    p: PType,
+    bits: u64,
+    mode: PcoMode = PcoMode.Classic,
+    base: u64 = 0,
+    quant: u64 = 0,
+    dict: Vec<u64> = [],
+    delta: PcoDelta = PcoDelta.None,
+    order: u64 = 0,
+    window: u64 = 0,
+    state: u64 = 0,
+    on_second: bool = false,
+    conv_shift: u64 = 0,
+    conv_bias: i64 = 0,
+    weights: Vec<i64> = [],
+    /// Lookbacks, primary, secondary. A variable of 0 bits is not there.
+    vars: Vec<Latent> = [],
+}
+
+priv fn no_latent() -> Latent { Latent { bits: 0, log: 0, bins: 0, next: [], take: [], extra: [], low: [], lows: [] } }
+
+@overflow(wrap)
+pub fn PcoChunk.read(meta: [u8], p: PType) -> PcoChunk fails { Error } {
+    let r = BitReader { b: meta, pos: 0 }
+    let bits = p.width() * 8
+    let c = PcoChunk { p, bits }
+    let mode = r.read(4)
+    match mode {
+        0 | 1 | 2 => {},
+        3 => { c.quant = r.read(8) },
+        4 => {
+            let n = r.read(25)
+            r.align()?
+            if n * bits > r.left() { fail bad("pco: a dictionary of $n values is cut") }
+            for _i in 0..n { c.dict.push(r.read(bits)) }
+            c.mode = PcoMode.Dict
+        },
+        _ => fail bad("pco: mode $mode"),
+    }
+    if mode == 1 || mode == 2 { c.base = r.read(bits) }
+    if mode == 1 {
+        c.mode = PcoMode.IntMult
+        if p.float() || c.base == 0 { fail bad("pco: a multiplier of ${c.base}") }
+    }
+    if mode == 2 {
+        c.mode = PcoMode.FloatMult
+        let f = from_ordered(c.base, p)
+        let man = mantissa(p)
+        let exp = (f >> man) & low_mask(bits - 1 - man)
+        if !p.float() || exp == low_mask(bits - 1 - man) || f & low_mask(bits - 1) == 0 { fail bad("pco: a float multiplier that is not a number") }
+    }
+    if mode == 3 {
+        c.mode = PcoMode.FloatQuant
+        if !p.float() || c.quant < 1 || c.quant > mantissa(p) { fail bad("pco: ${c.quant} quantized bits") }
+    }
+    match r.read(4) {
+        0 => {},
+        1 => {
+            c.delta = PcoDelta.Consecutive
+            c.order = r.read(3)
+            c.on_second = r.read(1) == 1
+            if c.order == 0 { fail bad("pco: deltas of order 0") }
+        },
+        2 => {
+            c.delta = PcoDelta.Lookback
+            let window = 1 + r.read(5)
+            let state = r.read(4)
+            c.on_second = r.read(1) == 1
+            if window > 24 || state > window { fail bad("pco: a window of 2^$window with 2^$state values") }
+            c.window = 1u64 << window
+            c.state = 1u64 << state
+        },
+        3 => {
+            c.delta = PcoDelta.Conv
+            c.conv_shift = r.read(5)
+            c.conv_bias = (r.read(64) ^ (1u64 << 63)).to_i64()
+            for _i in 0..1 + r.read(5) { c.weights.push(((r.read(32) ^ (1u64 << 31)) << 32).to_i64() >> 32) }
+        },
+        d => fail bad("pco: delta encoding $d"),
+    }
+    if r.short { fail bad("pco: the input is cut") }
+    c.vars.push(if c.delta == PcoDelta.Lookback { Latent.read(mut r, 32)? } else { no_latent() })
+    c.vars.push(Latent.read(mut r, if c.mode == PcoMode.Dict { 32 } else { bits })?)
+    c.vars.push(if c.mode == PcoMode.Classic || c.mode == PcoMode.Dict { no_latent() } else { Latent.read(mut r, bits)? })
+    r.align()?
+    if c.delta == PcoDelta.Lookback {
+        for l in c.vars[0].lows { if l < 1 || l > c.window { fail bad("pco: a lookback of $l") } }
+    }
+    if c.delta == PcoDelta.Conv {
+        let pb = c.vars[1].bits
+        if pb == 64 || c.conv_shift > std.num.min(31, 2 * pb - 1) { fail bad("pco: a convolution shifted by ${c.conv_shift}") }
+        // The weights must not let a sum overflow.
+        let sum: f64 = 0.0
+        for w in c.weights { sum = sum + abs64(w.to_f64()) }
+        if abs64(c.conv_bias.to_f64()) + (1u64 << pb).to_f64() * sum >= std.f64.pow(2.0, (2 * pb - 1).to_f64()) {
+            fail bad("pco: convolution weights that can overflow")
+        }
+    }
+    c
+}
+
+priv fn abs64(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+/// The delta encoding of variable `k`.
+priv fn PcoChunk.delta_of(c: PcoChunk, k: u64) -> PcoDelta {
+    if k == 0 || (k == 2 && (c.delta == PcoDelta.Conv || !c.on_second)) { PcoDelta.None } else { c.delta }
+}
+
+priv fn PcoChunk.state_len(c: PcoChunk, k: u64) -> u64 {
+    match c.delta_of(k) {
+        .None => 0,
+        .Consecutive => c.order,
+        .Lookback => c.state,
+        .Conv => c.weights.len(),
+    }
+}
+
+/// Decodes a page of `n` values to `out`, from byte `o`.
+@overflow(wrap)
+pub fn PcoChunk.page(c: PcoChunk, page: [u8], n: u64, mut out: [u8], o: u64) fails { Error } {
+    let r = BitReader { b: page, pos: 0 }
+    let states: Vec<Vec<u64>> = []
+    let ans: Vec<u64> = Vec.filled(12, 0)
+    for k in 0..3 {
+        let v = c.vars[k]
+        let state: Vec<u64> = []
+        if v.bits > 0 {
+            let ns = c.state_len(k)
+            if ns * v.bits > r.left() { fail bad("pco: a page is cut") }
+            for _i in 0..ns { state.push(r.read(v.bits)) }
+            for i in 0..4 { ans[k * 4 + i] = r.read(v.log) }
+        }
+        states.push(move state)
+    }
+    r.align()?
+    let main = n - std.num.min(n, c.state_len(1))
+    let counts: [u64; 3] = [main, main, n - std.num.min(n, c.state_len(2))]
+    let bodies: Vec<Vec<u64>> = []
+    for k in 0..3 {
+        if c.vars[k].bits > 0 && c.vars[k].bins == 0 && main > 0 { fail bad("pco: values without bins") }
+        bodies.push(Vec.filled(if c.vars[k].bits > 0 { n } else { 0 }, 0))
+    }
+    let start: u64 = 0
+    let extra: [u8; 256] = [0; 256]
+    while start < n {
+        for k in 0..3 {
+            let v = c.vars[k]
+            if v.bits == 0 || counts[k] <= start { continue }
+            let m = std.num.min(256, counts[k] - start)
+            for i in 0..m {
+                let lane = k * 4 + (i & 3)
+                let s = ans[lane]
+                bodies[k][start + i] = v.low[s]
+                extra[i] = v.extra[s]
+                ans[lane] = v.next[s].to_u64() + r.read(v.take[s].to_u64())
+            }
+            let mask = low_mask(v.bits)
+            for i in 0..m { bodies[k][start + i] = (bodies[k][start + i] + r.read(extra[i].to_u64())) & mask }
+        }
+        if r.short { fail bad("pco: a page is cut") }
+        start += 256
+    }
+    r.align()?
+    let back = std.mem.take(mut bodies[0])
+    if c.delta == PcoDelta.Lookback { for i in 0..main { if back[i] < 1 || back[i] > c.window { fail bad("pco: a lookback of ${back[i]}") } } }
+    let a = c.undelta(1, std.mem.take(mut bodies[1]), states[1], back, counts[1], n)
+    let b = c.undelta(2, std.mem.take(mut bodies[2]), states[2], back, counts[2], n)
+    let w = c.bits / 8
+    let mask = low_mask(c.bits)
+    let mid = 1u64 << (c.bits - 1)
+    let base = from_ordered(c.base, c.p)
+    for i in 0..n {
+        let l = a[i]
+        let x: u64 = match c.mode {
+            .Classic => l,
+            .Dict => {
+                if l >= c.dict.len() { fail bad("pco: code $l, the dictionary has ${c.dict.len()} values") }
+                c.dict[l]
+            },
+            .IntMult => (l * c.base + b[i]) & mask,
+            .FloatMult => (to_ordered(float_mul(c.p, int_float(l, c.p), base), c.p) + b[i] + mid) & mask,
+            .FloatQuant => {
+                let flip = if l < mid >> c.quant { ~low_mask(c.quant) & mask } else { mid }
+                // This mode gives the bits of the float at once.
+                store_word(mut out, o + i * w, c.bits, ((l << c.quant) ^ b[i] ^ flip) & mask)
+                continue
+            },
+        }
+        store_word(mut out, o + i * w, c.bits, from_ordered(x, c.p))
+    }
+}
+
+/// Undoes the delta encoding of variable `k`: `count` deltas after the values of `state`.
+@overflow(wrap)
+priv fn PcoChunk.undelta(c: PcoChunk, k: u64, move body: Vec<u64>, state: [u64], back: [u64], count: u64, n: u64) -> Vec<u64> {
+    let bits = c.vars[k].bits
+    if bits == 0 { return body }
+    let mask = low_mask(bits)
+    let mid = 1u64 << (bits - 1)
+    match c.delta_of(k) {
+        .None => body,
+        .Consecutive => {
+            for i in 0..n { body[i] = (body[i] + mid) & mask }
+            let m = state.len()
+            while m > 0 {
+                m -= 1
+                let moment = state[m]
+                for i in 0..n {
+                    let d = body[i]
+                    body[i] = moment
+                    moment = (moment + d) & mask
+                }
+            }
+            body
+        },
+        .Lookback => {
+            let h: Vec<u64> = state.to_vec()
+            let st = state.len()
+            for g in 0..count {
+                let x = (body[g] + mid) & mask
+                if st + g >= back[g] { x = (x + h[st + g - back[g]]) & mask }
+                h.push(x)
+            }
+            h
+        },
+        .Conv => {
+            let x: Vec<u64> = state.to_vec()
+            for i in 0..count {
+                let s = c.conv_bias
+                for j in 0..c.weights.len() { s += c.weights[j] * x[i + j].to_i64() }
+                let add = std.num.max(s, 0) >> c.conv_shift.to_i64()
+                x.push((((body[i] + mid) & mask) + add.to_u64()) & mask)
+            }
+            x
+        },
+    }
+}
+
+priv fn mantissa(p: PType) -> u64 { match p { .F16 => 10, .F32 => 23, _ => 52 } }
+
+/// pco sorts the values of a type as unsigned numbers. This gives back the bits of the value.
+@overflow(wrap)
+priv fn from_ordered(l: u64, p: PType) -> u64 {
+    let bits = p.width() * 8
+    let mid = 1u64 << (bits - 1)
+    if p.float() { return if l & mid != 0 { l ^ mid } else { ~l & low_mask(bits) } }
+    if p.signed() { l ^ mid } else { l }
+}
+
+@overflow(wrap)
+priv fn to_ordered(b: u64, p: PType) -> u64 {
+    let bits = p.width() * 8
+    let mid = 1u64 << (bits - 1)
+    if b & mid != 0 { ~b & low_mask(bits) } else { b | mid }
+}
+
+priv fn float_mul(p: PType, a: u64, b: u64) -> u64 {
+    match p {
+        .F16 => (std.f16.from_bits(a.to_u16()).to_f32() * std.f16.from_bits(b.to_u16()).to_f32()).to_f16().to_bits().to_u64(),
+        .F32 => (std.f32.from_bits(a.to_u32()) * std.f32.from_bits(b.to_u32())).to_bits().to_u64(),
+        _ => (std.f64.from_bits(a) * std.f64.from_bits(b)).to_bits(),
+    }
+}
+
+priv fn float_of(p: PType, v: u64) -> u64 {
+    match p {
+        .F16 => v.to_f32().to_f16().to_bits().to_u64(),
+        .F32 => v.to_f32().to_bits().to_u64(),
+        _ => v.to_f64().to_bits(),
+    }
+}
+
+/// The bits of the integer that latent `l` stands for, as a float.
+@overflow(wrap)
+priv fn int_float(l: u64, p: PType) -> u64 {
+    let bits = p.width() * 8
+    let mid = 1u64 << (bits - 1)
+    let exact = 1u64 << (mantissa(p) + 1)
+    let neg = if l < mid { low_mask(bits) } else { 0 }
+    let abs = (l ^ neg) & (mid - 1)
+    let f = if abs < exact { float_of(p, abs) } else { abs + float_of(p, exact) - exact }
+    f | (neg & mid)
+}
+
+priv fn dec_pco(c: Ctx, n: Node, t: DType, rows: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Prim)?
+    let head: [u8] = n.meta[0..0]
+    // For each chunk, how many pages it has. For each page, how many values.
+    let chunks: Vec<u64> = []
+    let pages: Vec<u64> = []
+    let total: u64 = 0
+    let at: u64 = 0
+    while pb_next(n.meta, mut at)? is .Some(f) {
+        if f.wire != Wire.Bytes { continue }
+        if f.num == 1 { head = f.b }
+        if f.num != 2 { continue }
+        let q: u64 = 0
+        let first = pages.len()
+        let inside: u64 = 0
+        while pb_next(f.b, mut q)? is .Some(g) {
+            if g.num != 1 || g.wire != Wire.Bytes { continue }
+            let nv = Msg.read(g.b)?.num[1]
+            if nv == 0 || nv > PCO_MAX_CHUNK - inside { fail bad("pco: a page of $nv values") }
+            inside += nv
+            pages.push(nv)
+        }
+        total += inside
+        chunks.push(pages.len() - first)
+    }
+    if head.len() == 0 || head[0] < 3 || head[0] > 4 || (head[0] == 4 && head.len() < 2) { fail unsupported("this version of pco") }
+    let a = prim_arr(t.ptype.width(), rows, Data {})
+    maybe_valid(c, n, 0, rows, 0, rows, mut a, mut pool)?
+    let valid = count_valid(a, c.env)
+    if total != valid { fail bad("pco: $total values stored, $valid are not null") }
+    if n.bufs.n != chunks.len() + pages.len() { fail bad("${n.bufs.n} buffers for ${chunks.len()} chunks and ${pages.len()} pages") }
+    let w = a.width
+    let out = pool.take(total * w)
+    let o: u64 = 0
+    let page: u64 = 0
+    for i in 0..chunks.len() {
+        let chunk = PcoChunk.read(n.bytes(c, i)?, t.ptype)?
+        for _k in 0..chunks[i] {
+            chunk.page(n.bytes(c, chunks.len() + page)?, pages[page], mut out, o)?
+            o += pages[page] * w
+            page += 1
+        }
+    }
+    a.data = spread(move out, a, w, c.env, mut pool)
+    a
+}

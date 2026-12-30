@@ -1,0 +1,107 @@
+namespace vortex
+
+priv fn dec_struct(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Struct)?
+    let nf = t.kids.len()
+    if n.kids.n != nf && n.kids.n != nf + 1 { fail bad("${n.kids.n} children for $nf fields") }
+    let first = n.kids.n - nf
+    let a = Arr { kind: Kind.Struct, len: cnt }
+    if first == 1 { kid_valid(c, n, 0, rows, lo, cnt, mut a, mut pool)? }
+    for i in 0..nf { a.kids.push(kid(c, n, first + i, t.kids[i], rows, lo, cnt, mut pool)?) }
+    a
+}
+
+priv fn dec_masked(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    if n.bufs.n != 0 || n.kids.n == 0 { fail bad("a masked array of ${n.bufs.n} buffers and ${n.kids.n} children") }
+    let a = kid(c, n, 0, t, rows, lo, cnt, mut pool)?
+    a.nulls = false
+    maybe_valid(c, n, 1, rows, lo, cnt, mut a, mut pool)?
+    a
+}
+
+priv fn dec_chunked(c: Ctx, n: Node, t: DType, rows: u64, mut pool: Pool) -> Arr fails { Error } {
+    if n.kids.n == 0 { fail bad("a chunked array without offsets") }
+    let chunks = n.kids.n - 1
+    let offs = kid_ints(c, n, 0, "chunk offsets", PType.U64, chunks + 1, 0, chunks + 1, mut pool)?
+    let parts: Vec<Arr> = []
+    let total: u64 = 0
+    for i in 0..chunks {
+        if offs[i + 1] < offs[i] || offs[i + 1] - offs[i] > rows - total { fail bad("chunk $i is past the $rows rows") }
+        let size = offs[i + 1] - offs[i]
+        parts.push(kid(c, n, i + 1, t, size, 0, size, mut pool)?)
+        total += size
+    }
+    if total != rows { fail bad("chunks of $total rows, want $rows") }
+    pool.give_words(move offs)
+    concat(move parts, empty_arr(t), c.env, mut pool)?
+}
+
+priv fn list_elem(t: DType) -> view DType from { t } fails { Error } {
+    if t.kind != Kind.List || t.kids.len() != 1 { fail bad("a list array for a ${t.kind} column") }
+    t.kids[0]
+}
+
+priv fn dec_list(c: Ctx, n: Node, t: DType, rows: u64, mut pool: Pool) -> Arr fails { Error } {
+    let et = list_elem(t)?
+    let m = Msg.read(n.meta)?
+    let elen = m.count(1)?
+    let offs = kid_ints(c, n, 1, "list offsets", m.int_type(2)?, rows + 1, 0, rows + 1, mut pool)?
+    spans_of(mut offs, rows, elen)?
+    let a = Arr { kind: Kind.List, len: rows, spans: move offs, kids: [kid(c, n, 0, et, elen, 0, elen, mut pool)?] }
+    maybe_valid(c, n, 2, rows, 0, rows, mut a, mut pool)?
+    a
+}
+
+/// Turns `n + 1` offsets into `n` spans, after checking them.
+priv fn spans_of(mut offs: [u64], n: u64, limit: u64) fails { Error } {
+    if limit > SPAN_MAX { fail unsupported("more than 4 G elements in one array") }
+    let prev = offs[0]
+    let ok = true
+    for i in 0..n {
+        let next = offs[i + 1]
+        ok = ok && next >= prev && next <= limit
+        offs[i] = if ok { span(prev, next - prev) } else { 0 }
+        prev = next
+    }
+    if !ok || prev > limit { fail bad("offsets that decrease, or go past the $limit elements") }
+}
+
+priv fn dec_listview(c: Ctx, n: Node, t: DType, rows: u64, mut pool: Pool) -> Arr fails { Error } {
+    let et = list_elem(t)?
+    let m = Msg.read(n.meta)?
+    if n.bufs.n != 0 { fail bad("${n.bufs.n} buffers, want 0") }
+    let elen = m.count(1)?
+    if elen > SPAN_MAX { fail unsupported("more than 4 G elements in one array") }
+    let spans = kid_ints(c, n, 1, "list offsets", m.int_type(2)?, rows, 0, rows, mut pool)?
+    let sizes = kid_ints(c, n, 2, "list sizes", m.int_type(3)?, rows, 0, rows, mut pool)?
+    for i in 0..rows {
+        if spans[i] > elen || sizes[i] > elen - spans[i] { fail bad("list $i is past the $elen elements") }
+        spans[i] = span(spans[i], sizes[i])
+    }
+    pool.give_words(move sizes)
+    let a = Arr { kind: Kind.List, len: rows, spans: move spans, kids: [kid(c, n, 0, et, elen, 0, elen, mut pool)?] }
+    maybe_valid(c, n, 3, rows, 0, rows, mut a, mut pool)?
+    a
+}
+
+priv fn dec_fsl(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.FixedSizeList)?
+    if n.bufs.n != 0 { fail bad("${n.bufs.n} buffers, want 0") }
+    let s = t.size
+    if s > 0 && rows > MAX_COUNT / s { fail bad("$rows lists of $s elements") }
+    let a = Arr { kind: Kind.FixedSizeList, len: cnt, size: s }
+    a.kids.push(kid(c, n, 0, t.kids[0], rows * s, lo * s, cnt * s, mut pool)?)
+    maybe_valid(c, n, 1, rows, lo, cnt, mut a, mut pool)?
+    a
+}
+
+priv fn dec_map(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Map)?
+    n.shape(0, 1)?
+    let ks = n.kids
+    let kt = ks.table(0)?
+    let k = Node.open(c, kt, n.depth + 1)?
+    if k.enc != Enc.ListView { fail bad("the entries of a map are ${k.enc}, want ListView") }
+    let lt = DType { kind: Kind.List, nullable: t.nullable, kids: [t.kids[0].clone()] }
+    decode(c, k, lt, rows, lo, cnt, mut pool)?
+}

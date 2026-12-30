@@ -1,0 +1,375 @@
+namespace vortex
+
+/// What decoded arrays point into: the bytes of the file, and the dictionaries of the scan.
+@derive(Copy)
+pub struct Env { file: [u8], dicts: [Arr] }
+
+/// Where bytes live. Tasks cannot send each other views, so an array says where to look.
+@derive(Copy, Eq)
+pub enum Where { Own, File, Dict { id: u64 } }
+
+/// `len` bytes from `at`: of `own`, of the file, or of the values of a dictionary. `own` can be
+/// longer than what is used, its other bytes mean nothing.
+pub struct Data { own: Vec<u8> = [], src: Where = Where.Own, at: u64 = 0, len: u64 = 0 }
+
+pub fn Data.of(d: view Data, env: Env) -> [u8] from { d, env } {
+    match d.src {
+        .Own => d.own[d.at..d.at + d.len],
+        .File => env.file[d.at..d.at + d.len],
+        .Dict { id } => Data.of(env.dicts[id].data, env)[d.at..d.at + d.len],
+    }
+}
+
+pub fn Data.owned(move v: Vec<u8>, len: u64) -> Data { Data { own: move v, len } }
+
+/// The same bytes in a buffer that can be written.
+pub fn Data.writable(move d: Data, env: Env, mut pool: Pool) -> Data {
+    if d.src == Where.Own { return move d }
+    let out = pool.take(d.len)
+    out.copy_from_slice(0, d.of(env), 0, d.len)
+    Data.owned(move out, d.len)
+}
+
+@inline
+priv fn bit(b: [u8], i: u64) -> bool { (b[i >> 3] >> (i & 7).to_u8()) & 1 == 1 }
+
+/// A span of strings or lists: where it starts in the low half, how long it is in the high half.
+@inline
+priv fn span(start: u64, len: u64) -> u64 { start | (len << 32) }
+
+@inline
+priv fn span_start(s: u64) -> u64 { s & 0xffff_ffff }
+
+@inline
+priv fn span_len(s: u64) -> u64 { s >> 32 }
+
+priv const SPAN_MAX: u64 = 0xffff_ffff
+
+/// Decoded values. Extensions are decoded as their storage and maps as lists of
+/// `{key, value}`, so `kind` is never `Extension` or `Map`.
+///
+/// - `Bool`: a bit per value in `data`, from bit `off`
+/// - `Prim`, `Decimal`: `width` little-endian bytes per value in `data`
+/// - `Utf8`, `Binary`: bytes in `data`, a span per value in `spans` from `at`
+/// - `List`: elements in `kids[0]`, a span per value in `spans` from `at`
+/// - `FixedSizeList`: `size` elements per value in `kids[0]`
+/// - `Struct`: a kid per field
+pub struct Arr {
+    kind: Kind,
+    len: u64,
+    width: u64 = 0,
+    data: Data = Data {},
+    off: u64 = 0,
+    /// Whether some values can be null. When it is true, `valid` has a bit per value from `voff`.
+    nulls: bool = false,
+    valid: Data = Data {},
+    voff: u64 = 0,
+    spans: Vec<u64> = [],
+    at: u64 = 0,
+    size: u64 = 0,
+    kids: Vec<Arr> = [],
+}
+
+/// Whether value `i` is null.
+pub fn Arr.is_null(a: Arr, env: Env, i: u64) -> bool {
+    if a.kind == Kind.Null { return true }
+    a.nulls && !bit(a.valid.of(env), a.voff + i)
+}
+
+/// Keeps `n` values from `lo`. Nothing is copied.
+pub fn Arr.slice(mut a: Arr, lo: u64, n: u64) {
+    a.voff += lo
+    match a.kind {
+        .Bool => a.off += lo,
+        .Prim | .Decimal => {
+            a.data.at += lo * a.width
+            a.data.len = n * a.width
+        },
+        .Utf8 | .Binary | .List => a.at += lo,
+        .FixedSizeList => {
+            let size = a.size
+            for k in mut a.kids { k.slice(lo * size, n * size) }
+        },
+        .Struct => { for k in mut a.kids { k.slice(lo, n) } },
+        _ => {},
+    }
+    a.len = n
+}
+
+/// Buffers a task uses again and again, and the limits of what a hostile file can make it do.
+pub struct Pool {
+    bytes: Vec<Vec<u8>> = [],
+    spans: Vec<Vec<u64>> = [],
+    zstd: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new(),
+    /// Array nodes the segment being decoded can still have.
+    budget: u64 = 0,
+}
+
+/// Kernels write whole words: every buffer has this many bytes after the ones asked for.
+priv const PAD: u64 = 64
+
+priv const POOL_MAX: u64 = 64
+
+/// A buffer of `n` bytes at least, plus `PAD`. Its content means nothing.
+pub fn Pool.take(mut p: Pool, n: u64) -> Vec<u8> {
+    let i = p.bytes.len()
+    while i > 0 {
+        i -= 1
+        if p.bytes[i].len() >= n + PAD {
+            let last = p.bytes.len() - 1
+            p.bytes.swap(i, last)
+            return p.bytes.try_pop() ?? []
+        }
+    }
+    // Round up, so that segments of about the same size share their buffers.
+    Vec.zeroed_u8((n + PAD + 4095) / 4096 * 4096)
+}
+
+/// A buffer of `n` zeros, plus `PAD`.
+pub fn Pool.zeros(mut p: Pool, n: u64) -> Vec<u8> {
+    let v = p.take(n)
+    std.slice.fill(mut v[0..n], 0)
+    v
+}
+
+/// `n` numbers. Their values mean nothing.
+pub fn Pool.words(mut p: Pool, n: u64) -> Vec<u64> {
+    let i = p.spans.len()
+    while i > 0 {
+        i -= 1
+        if p.spans[i].len() >= n {
+            let last = p.spans.len() - 1
+            p.spans.swap(i, last)
+            return p.spans.try_pop() ?? []
+        }
+    }
+    Vec.filled((n + 511) / 512 * 512, 0)
+}
+
+pub fn Pool.give_bytes(mut p: Pool, move v: Vec<u8>) {
+    if v.len() > 0 && p.bytes.len() < POOL_MAX { p.bytes.push(move v) }
+}
+
+pub fn Pool.give_words(mut p: Pool, move v: Vec<u64>) {
+    if v.len() > 0 && p.spans.len() < POOL_MAX { p.spans.push(move v) }
+}
+
+/// Takes the buffers of an array nobody needs any more.
+pub fn Pool.give(mut p: Pool, move a: Arr) {
+    let Arr { data, valid, spans, kids, .. } = move a
+    let Data { own, .. } = move data
+    p.give_bytes(move own)
+    let Data { own: bits, .. } = move valid
+    p.give_bytes(move bits)
+    p.give_words(move spans)
+    for k in move kids { p.give(move k) }
+}
+
+/// The row a null comes from, in the indexes of `take`.
+priv const NO_ROW: u64 = 0xffff_ffff_ffff_ffff
+
+/// The values of the rows `idx`, copied. Every index is a row of `a`, or `NO_ROW` for a null.
+priv fn take(a: Arr, env: Env, idx: [u64], mut pool: Pool) -> Arr fails { Error } {
+    let n = idx.len()
+    let holes = false
+    for i in idx { holes = holes || i == NO_ROW }
+    let out = Arr { kind: a.kind, len: n, width: a.width, size: a.size }
+    if (holes || a.nulls) && a.kind != Kind.Null {
+        let bits = pool.zeros((n + 7) / 8)
+        let from = a.valid.of(env)
+        for k in 0..n {
+            let i = idx[k]
+            if i != NO_ROW && (!a.nulls || bit(from, a.voff + i)) { set_bit(mut bits, k) }
+        }
+        out.nulls = true
+        out.valid = Data.owned(move bits, (n + 7) / 8)
+    }
+    match a.kind {
+        .Null | .Extension | .Map | .Variant => {},
+        .Bool => {
+            let bits = pool.zeros((n + 7) / 8)
+            let from = a.data.of(env)
+            for k in 0..n { if idx[k] != NO_ROW && bit(from, a.off + idx[k]) { set_bit(mut bits, k) } }
+            out.data = Data.owned(move bits, (n + 7) / 8)
+        },
+        .Prim | .Decimal => {
+            let w = a.width
+            let to = pool.take(n * w)
+            take_fixed(a.data.of(env), w, idx, mut to)
+            out.data = Data.owned(move to, n * w)
+        },
+        .Utf8 | .Binary => {
+            let from = a.data.of(env)
+            let spans = pool.words(n)
+            let total: u64 = 0
+            for k in 0..n { if idx[k] != NO_ROW { total += span_len(a.spans[a.at + idx[k]]) } }
+            if total > SPAN_MAX { fail unsupported("more than 4 GiB of text in one array") }
+            let to = pool.take(total)
+            let o: u64 = 0
+            for k in 0..n {
+                spans[k] = 0
+                if idx[k] == NO_ROW { continue }
+                let s = a.spans[a.at + idx[k]]
+                to.copy_from_slice(o, from, span_start(s), span_len(s))
+                spans[k] = span(o, span_len(s))
+                o += span_len(s)
+            }
+            out.data = Data.owned(move to, total)
+            out.spans = move spans
+        },
+        .List => {
+            let spans = pool.words(n)
+            let elems: Vec<u64> = []
+            for k in 0..n {
+                spans[k] = 0
+                if idx[k] == NO_ROW { continue }
+                let s = a.spans[a.at + idx[k]]
+                spans[k] = span(elems.len(), span_len(s))
+                if elems.len() + span_len(s) > SPAN_MAX { fail unsupported("more than 4 G elements in one array") }
+                for e in 0..span_len(s) { elems.push(span_start(s) + e) }
+            }
+            out.spans = move spans
+            out.kids = [take(a.kids[0], env, elems, mut pool)?]
+        },
+        .FixedSizeList => {
+            let elems: Vec<u64> = Vec.with_capacity(n * a.size)
+            for i in idx { for e in 0..a.size { elems.push(if i == NO_ROW { NO_ROW } else { i * a.size + e }) } }
+            out.kids = [take(a.kids[0], env, elems, mut pool)?]
+        },
+        .Struct => { for k in a.kids { out.kids.push(take(k, env, idx, mut pool)?) } },
+    }
+    out
+}
+
+@inline
+priv fn set_bit(mut b: [u8], i: u64) { b[i >> 3] = b[i >> 3] | (1u8 << (i & 7).to_u8()) }
+
+@inline
+@overflow(wrap)
+priv fn clear_bit(mut b: [u8], i: u64) { b[i >> 3] = b[i >> 3] & ~(1u8 << (i & 7).to_u8()) }
+
+priv fn take_fixed(from: [u8], w: u64, idx: [u64], mut to: [u8]) {
+    let n = idx.len()
+    match w {
+        1 => { for k in 0..n { to[k] = if idx[k] == NO_ROW { 0 } else { from[idx[k]] } } },
+        2 => { for k in 0..n { std.bytes.store_u16_le_slice(mut to, k * 2, if idx[k] == NO_ROW { 0 } else { std.bytes.load_u16_le(from, idx[k] * 2) }) } },
+        4 => { for k in 0..n { std.bytes.store_u32_le_slice(mut to, k * 4, if idx[k] == NO_ROW { 0 } else { std.bytes.load_u32_le(from, idx[k] * 4) }) } },
+        8 => { for k in 0..n { std.bytes.store_u64_le_slice(mut to, k * 8, if idx[k] == NO_ROW { 0 } else { std.bytes.load_u64_le(from, idx[k] * 8) }) } },
+        _ => {
+            for k in 0..n {
+                for b in 0..w { to[k * w + b] = if idx[k] == NO_ROW { 0 } else { from[idx[k] * w + b] } }
+            }
+        },
+    }
+}
+
+/// One array of all the values of `parts`, which have the same type. The parts are copied.
+priv fn concat(move parts: Vec<Arr>, empty: Arr, env: Env, mut pool: Pool) -> Arr fails { Error } {
+    if parts.len() == 1 { return parts.try_pop() ?? empty.clone() }
+    let total: u64 = 0
+    let nulls = false
+    let width: u64 = empty.width
+    for p in parts {
+        total += p.len
+        nulls = nulls || p.nulls
+        width = std.num.max(width, p.width)
+    }
+    let out = Arr { kind: empty.kind, len: total, width, size: empty.size }
+    if nulls {
+        let bits = pool.zeros((total + 7) / 8)
+        let k: u64 = 0
+        for p in parts {
+            let from = p.valid.of(env)
+            for i in 0..p.len { if !p.nulls || bit(from, p.voff + i) { set_bit(mut bits, k + i) } }
+            k += p.len
+        }
+        out.nulls = true
+        out.valid = Data.owned(move bits, (total + 7) / 8)
+    }
+    match empty.kind {
+        .Null | .Extension | .Map | .Variant => {},
+        .Bool => {
+            let bits = pool.zeros((total + 7) / 8)
+            let k: u64 = 0
+            for p in parts {
+                let from = p.data.of(env)
+                for i in 0..p.len { if bit(from, p.off + i) { set_bit(mut bits, k + i) } }
+                k += p.len
+            }
+            out.data = Data.owned(move bits, (total + 7) / 8)
+        },
+        .Prim | .Decimal => {
+            let to = pool.take(total * width)
+            let o: u64 = 0
+            for p in parts {
+                let from = p.data.of(env)
+                if p.width == width {
+                    to.copy_from_slice(o, from, 0, from.len())
+                    o += from.len()
+                    continue
+                }
+                for i in 0..p.len {
+                    let sign: u8 = if from[(i + 1) * p.width - 1] >= 128 { 255 } else { 0 }
+                    for b in 0..width { to[o + b] = if b < p.width { from[i * p.width + b] } else { sign } }
+                    o += width
+                }
+            }
+            out.data = Data.owned(move to, total * width)
+        },
+        .Utf8 | .Binary => {
+            let bytes: u64 = 0
+            for p in parts { bytes += p.data.len }
+            if bytes > SPAN_MAX { fail unsupported("more than 4 GiB of text in one array") }
+            let to = pool.take(bytes)
+            let spans = pool.words(total)
+            let o: u64 = 0
+            let k: u64 = 0
+            for p in parts {
+                let from = p.data.of(env)
+                to.copy_from_slice(o, from, 0, from.len())
+                for i in 0..p.len { spans[k + i] = p.spans[p.at + i] + o }
+                o += from.len()
+                k += p.len
+            }
+            out.data = Data.owned(move to, bytes)
+            out.spans = move spans
+        },
+        .List => {
+            let spans = pool.words(total)
+            let k: u64 = 0
+            let base: u64 = 0
+            for p in parts {
+                for i in 0..p.len { spans[k + i] = p.spans[p.at + i] + base }
+                k += p.len
+                base += p.kids[0].len
+            }
+            if base > SPAN_MAX { fail unsupported("more than 4 G elements in one array") }
+            out.spans = move spans
+            out.kids = [concat(kid_of(mut parts, 0), empty.kids[0], env, mut pool)?]
+        },
+        .FixedSizeList => { out.kids = [concat(kid_of(mut parts, 0), empty.kids[0], env, mut pool)?] },
+        .Struct => { for f in 0..empty.kids.len() { out.kids.push(concat(kid_of(mut parts, f), empty.kids[f], env, mut pool)?) } },
+    }
+    for p in move parts { pool.give(move p) }
+    out
+}
+
+/// Moves kid `f` out of every part. An empty array takes its place.
+priv fn kid_of(mut parts: Vec<Arr>, f: u64) -> Vec<Arr> {
+    let out: Vec<Arr> = Vec.with_capacity(parts.len())
+    for p in mut parts { out.push(std.mem.replace(mut p.kids[f], Arr { kind: Kind.Null, len: 0 })) }
+    out
+}
+
+/// An array of no value, for each type.
+priv fn empty_arr(t: DType) -> Arr {
+    let s = t.storage()
+    let a = Arr { kind: if s.kind == Kind.Map { Kind.List } else { s.kind }, len: 0, size: s.size }
+    if s.kind == Kind.Prim { a.width = s.ptype.width() }
+    if s.kind == Kind.Decimal { a.width = 1 }
+    for k in s.kids { a.kids.push(empty_arr(k)) }
+    a
+}
+
+/// Takes the bytes out of `d`, and leaves it empty.
+priv fn grab(mut d: Data) -> Data { std.mem.replace(mut d, Data {}) }

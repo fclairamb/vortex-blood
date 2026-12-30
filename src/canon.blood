@@ -1,0 +1,99 @@
+/// The hash of a column that the Rust reference also computes: each row is a byte that says
+/// whether it has a value, then the value.
+namespace vortex
+
+/// Appends row `i` of `a`, of type `t`.
+priv fn canon_row(a: Arr, env: Env, t: DType, i: u64, mut out: Vec<u8>) {
+    if a.is_null(env, i) {
+        out.push(0)
+        return
+    }
+    out.push(1)
+    let s = t.storage()
+    match a.kind {
+        .Bool => out.push(if bit(a.data.of(env), a.off + i) { 1 } else { 0 }),
+        .Prim => out.push_bytes(a.data.of(env)[i * a.width..(i + 1) * a.width]),
+        .Decimal => {
+            let v = a.data.of(env)[i * a.width..(i + 1) * a.width]
+            let sign: u8 = if v[a.width - 1] >= 128 { 255 } else { 0 }
+            let want: u64 = if s.precision <= 38 { 16 } else { 32 }
+            for b in 0..want { out.push(if b < a.width { v[b] } else { sign }) }
+        },
+        .Utf8 | .Binary => {
+            let v = a.spans[a.at + i]
+            canon_len(span_len(v), mut out)
+            out.push_bytes(a.data.of(env)[span_start(v)..span_start(v) + span_len(v)])
+        },
+        .List => {
+            let v = a.spans[a.at + i]
+            canon_len(span_len(v), mut out)
+            for k in 0..span_len(v) { canon_row(a.kids[0], env, s.kids[0], span_start(v) + k, mut out) }
+        },
+        .FixedSizeList if t.id == "vortex.uuid" => {
+            // 16 bytes, without the validity of each.
+            let v = a.kids[0]
+            out.push_bytes(v.data.of(env)[i * 16..(i + 1) * 16])
+        },
+        .FixedSizeList => { for k in 0..a.size { canon_row(a.kids[0], env, s.kids[0], i * a.size + k, mut out) } },
+        .Struct => { for k in 0..a.kids.len() { canon_row(a.kids[k], env, s.kids[k], i, mut out) } },
+        _ => {},
+    }
+}
+
+priv fn canon_len(n: u64, mut out: Vec<u8>) { for k in 0..4 { out.push(((n >> (8 * k)) & 255).to_u8()) } }
+
+pub struct ColumnHash { name: str, nulls: u64, sha256: str }
+
+/// Hashes a column, and the fields inside it under dotted names. `above` has the parents of the
+/// column: a field of a null struct is null.
+priv fn hash_into(a: Arr, env: Env, t: DType, name: str, above: [bool], mut out: Vec<ColumnHash>) {
+    let bytes: Vec<u8> = []
+    let nulls: u64 = 0
+    let gone: Vec<bool> = Vec.with_capacity(a.len)
+    for i in 0..a.len {
+        let none = (above.len() > 0 && above[i]) || a.is_null(env, i)
+        gone.push(none)
+        if none {
+            nulls += 1
+            bytes.push(0)
+        } else {
+            canon_row(a, env, t, i, mut bytes)
+        }
+    }
+    let sum: [u8; 32] = [0; 32]
+    std.crypto.sha256_into(bytes, mut sum)
+    let hex = ""
+    let digits = "0123456789abcdef"
+    for b in sum {
+        let h = (b >> 4).to_u64()
+        let l = (b & 15).to_u64()
+        hex.push(digits[h..h + 1])
+        hex.push(digits[l..l + 1])
+    }
+    out.push(ColumnHash { name: name.clone(), nulls, sha256: move hex })
+    if a.kind == Kind.Struct {
+        let s = t.storage()
+        for k in 0..a.kids.len() { hash_into(a.kids[k], env, s.kids[k], "$name.${s.names[k]}", gone, mut out) }
+    }
+}
+
+/// The hash of each column of the file.
+pub fn File.hashes(f: File) -> Vec<ColumnHash> fails { Error } {
+    let out: Vec<ColumnHash> = []
+    let pool = Pool {}
+    let root = f.root()?
+    let env = Env { file: f.bytes, dicts: [] }
+    if root.enc != LayoutEnc.Struct {
+        // The whole table is one array, or chunks of tables.
+        let all = f.read([], root, f.schema, 0, f.rows, mut pool)?
+        for i in 0..f.schema.kids.len() { hash_into(all.kids[i], env, f.schema.kids[i], f.schema.names[i], [], mut out) }
+        return out
+    }
+    for i in 0..f.schema.kids.len() {
+        let l = f.field(root, f.schema, i)?
+        let a = f.read([], l, f.schema.kids[i], 0, f.rows, mut pool)?
+        hash_into(a, env, f.schema.kids[i], f.schema.names[i], [], mut out)
+        pool.give(move a)
+    }
+    out
+}

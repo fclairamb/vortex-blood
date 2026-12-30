@@ -1,0 +1,958 @@
+namespace vortex
+
+/// The encodings of arrays this reader decodes.
+@derive(Copy, Eq, Show)
+pub enum Enc {
+    Null, Bool, ByteBool, Primitive, Struct, Chunked, Constant, Ext, Masked, VarBin, VarBinView,
+    List, ListView, FixedSizeList, Map, Decimal, DecimalByteParts, BitPacked, FoR, Rle, Delta, ZigZag,
+    Sequence, RunEnd, Dict, Sparse, Alp, AlpRd, DateTimeParts, Fsst, OnPair, Zstd, Pco,
+    Unknown,
+}
+
+pub fn Enc.of(id: str) -> Enc {
+    match id {
+        "vortex.null" => .Null,
+        "vortex.bool" => .Bool,
+        "vortex.bytebool" => .ByteBool,
+        "vortex.primitive" => .Primitive,
+        "vortex.struct" => .Struct,
+        "vortex.chunked" => .Chunked,
+        "vortex.constant" => .Constant,
+        "vortex.ext" => .Ext,
+        "vortex.masked" => .Masked,
+        "vortex.varbin" => .VarBin,
+        "vortex.varbinview" => .VarBinView,
+        "vortex.list" => .List,
+        "vortex.listview" => .ListView,
+        "vortex.fixed_size_list" => .FixedSizeList,
+        "vortex.map" => .Map,
+        "vortex.decimal" => .Decimal,
+        "vortex.decimal_byte_parts" => .DecimalByteParts,
+        "fastlanes.bitpacked" => .BitPacked,
+        "fastlanes.for" => .FoR,
+        "fastlanes.rle" => .Rle,
+        "fastlanes.delta" => .Delta,
+        "vortex.zigzag" => .ZigZag,
+        "vortex.sequence" => .Sequence,
+        "vortex.runend" => .RunEnd,
+        "vortex.dict" => .Dict,
+        "vortex.sparse" => .Sparse,
+        "vortex.alp" => .Alp,
+        "vortex.alprd" => .AlpRd,
+        "vortex.datetimeparts" => .DateTimeParts,
+        "vortex.fsst" => .Fsst,
+        "vortex.onpair" => .OnPair,
+        "vortex.zstd" => .Zstd,
+        "vortex.pco" => .Pco,
+        _ => .Unknown,
+    }
+}
+
+/// What every node of a segment shares. `bufs` has two numbers per buffer: where it starts in
+/// the file and its length, both checked.
+@derive(Copy)
+pub struct Ctx { env: Env, base: u64, body: u64, bufs: [u64], ids: [str], encs: [Enc], max_rows: u64 }
+
+/// One node of the tree of encodings.
+@derive(Copy)
+pub struct Node { enc: Enc, meta: [u8], kids: Vector, bufs: Vector, depth: u64 }
+
+priv const MAX_DEPTH: u64 = 128
+
+pub fn Node.open(c: Ctx, t: Table, depth: u64) -> Node from { c, t } fails { Error } {
+    if depth > MAX_DEPTH { fail bad("arrays nested deeper than $MAX_DEPTH") }
+    let e = t.u16(0)?
+    if e >= c.encs.len() { fail bad("encoding $e, the footer has ${c.encs.len()}") }
+    if c.encs[e] == Enc.Unknown { fail unsupported("encoding ${c.ids[e]}") }
+    Node { enc: c.encs[e], meta: t.bytes(1)?, kids: t.vector(2, 4)?, bufs: t.vector(3, 2)?, depth }
+}
+
+/// Decodes `cnt` rows from `lo` of the array in `len` bytes of the file from `at`. The caller
+/// has checked that the segment is in the file. When `sel` has rows, only those are decoded, or
+/// nothing when that is not possible.
+priv fn decode_segment(
+    env: Env, ids: [str], encs: [Enc], at: u64, len: u64, t: DType, rows: u64, lo: u64, cnt: u64, max_rows: u64,
+    sel: [u64], mut pool: Pool,
+) -> Option<Arr> fails { Error } {
+    let seg = env.file[at..at + len]
+    if len < 4 { fail bad("a segment of $len bytes") }
+    let n = std.bytes.load_u32_le(seg, len - 4).to_u64()
+    if n > len - 4 { fail bad("an array header of $n bytes in a segment of $len") }
+    let body = len - 4 - n
+    let msg = Table.root(seg[body..body + n])?
+    let list = msg.vector(1, 8)?
+    let bufs: Vec<u64> = Vec.with_capacity(2 * list.n)
+    let pos: u64 = 0
+    for i in 0..list.n {
+        let p = list.at + 8 * i
+        if list.b[p + 3] != 0 { fail unsupported("compressed buffers") }
+        let start = pos + std.bytes.load_u16_le(list.b, p).to_u64()
+        let size = std.bytes.load_u32_le(list.b, p + 4).to_u64()
+        pos = start + size
+        if pos > body { fail bad("buffer $i ends at $pos, past the $body bytes of data") }
+        bufs.push(at + start)
+        bufs.push(size)
+    }
+    pool.budget = n / 4
+    let c = Ctx { env, base: at, body, bufs, ids, encs, max_rows }
+    let n0 = Node.open(c, msg.table(0)?, 0)?
+    if sel.len() > 0 { decode_rows(c, n0, t, rows, sel, mut pool)? } else { .Some(decode(c, n0, t, rows, lo, cnt, mut pool)?) }
+}
+
+/// Decodes `cnt` rows from `lo` of a node of `rows` rows.
+priv fn decode(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    if pool.budget == 0 { fail bad("an array that repeats itself") }
+    pool.budget -= 1
+    if rows > c.max_rows { fail bad("an array of $rows rows, too many for this file") }
+    let a: Arr = match n.enc {
+        // These read only the rows that are asked.
+        .Primitive => dec_primitive(c, n, t, rows, lo, cnt, mut pool)?,
+        .Bool => dec_bool(c, n, t, rows, lo, cnt, mut pool)?,
+        .Decimal => dec_decimal(c, n, t, rows, lo, cnt, mut pool)?,
+        .DecimalByteParts => dec_decimal_parts(c, n, t, rows, lo, cnt, mut pool)?,
+        .Ext => dec_ext(c, n, t, rows, lo, cnt, mut pool)?,
+        .BitPacked => dec_bitpacked(c, n, t, rows, lo, cnt, .None, mut pool)?,
+        .FoR => dec_for(c, n, t, rows, lo, cnt, mut pool)?,
+        .ZigZag => dec_zigzag(c, n, t, rows, lo, cnt, mut pool)?,
+        .Sequence => dec_sequence(n, t, lo, cnt, mut pool)?,
+        .Constant => dec_constant(c, n, t, cnt, mut pool)?,
+        .Dict => dec_dict(c, n, t, rows, lo, cnt, mut pool)?,
+        .Alp => dec_alp(c, n, t, rows, lo, cnt, mut pool)?,
+        .AlpRd => dec_alprd(c, n, t, rows, lo, cnt, mut pool)?,
+        .DateTimeParts => dec_datetimeparts(c, n, t, rows, lo, cnt, mut pool)?,
+        .Fsst => dec_fsst(c, n, t, rows, lo, cnt, mut pool)?,
+        .OnPair => dec_onpair(c, n, t, rows, lo, cnt, mut pool)?,
+        .VarBin => dec_varbin(c, n, t, rows, lo, cnt, mut pool)?,
+        .VarBinView => dec_varbinview(c, n, t, rows, lo, cnt, mut pool)?,
+        .Struct => dec_struct(c, n, t, rows, lo, cnt, mut pool)?,
+        .Masked => dec_masked(c, n, t, rows, lo, cnt, mut pool)?,
+        .FixedSizeList => dec_fsl(c, n, t, rows, lo, cnt, mut pool)?,
+        .RunEnd => dec_runend(c, n, t, rows, lo, cnt, mut pool)?,
+        .Map => dec_map(c, n, t, rows, lo, cnt, mut pool)?,
+        .Null => {
+            if t.kind != Kind.Null { fail bad("a null array for a ${t.kind} column") }
+            Arr { kind: Kind.Null, len: cnt }
+        },
+        // These decode everything.
+        .ByteBool => dec_bytebool(c, n, t, rows, mut pool)?,
+        .List => dec_list(c, n, t, rows, mut pool)?,
+        .ListView => dec_listview(c, n, t, rows, mut pool)?,
+        .Chunked => dec_chunked(c, n, t, rows, mut pool)?,
+        .Rle => dec_rle(c, n, t, rows, mut pool)?,
+        .Delta => dec_delta(c, n, t, rows, mut pool)?,
+        .Sparse => dec_sparse(c, n, t, rows, mut pool)?,
+        .Zstd => dec_zstd(c, n, t, rows, mut pool)?,
+        .Pco => dec_pco(c, n, t, rows, mut pool)?,
+        .Unknown => fail unsupported("an unknown encoding"),
+    }
+    if a.len != cnt { a.slice(lo, cnt) }
+    a
+}
+
+/// Rows `lo..lo + cnt` of child `i`.
+priv fn kid(c: Ctx, n: Node, i: u64, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    let ks = n.kids
+    let w = ks.table(i)?
+    let k = Node.open(c, w, n.depth + 1)?
+    decode(c, k, t, rows, lo, cnt, mut pool)?
+}
+
+/// Numbers that count or place things: child `i`, which has no null and nothing negative.
+priv fn kid_ints(
+    c: Ctx, n: Node, i: u64, what: str, p: PType, rows: u64, lo: u64, cnt: u64, mut pool: Pool,
+) -> Vec<u64> fails { Error } {
+    let a = kid(c, n, i, prim_type(p), rows, lo, cnt, mut pool)?
+    if a.nulls { fail bad("$what: nulls") }
+    let out = pool.words(cnt)
+    if !widen(a.data.of(c.env), p, cnt, mut out) { fail bad("$what: a negative number, or one that is too large") }
+    pool.give(move a)
+    out
+}
+
+/// Widens integers to 64 bits. False when one is negative or past 2^63.
+@overflow(wrap)
+priv fn widen(b: [u8], p: PType, n: u64, mut out: [u64]) -> bool {
+    let d = b[0..n * p.width()]
+    let o = out[0..n]
+    let any: u64 = 0
+    match p {
+        .U8 => { for i in 0..n { out[i] = d[i].to_u64() } },
+        .U16 => { for i in 0..n { out[i] = std.bytes.load_u16_le(d, i * 2).to_u64() } },
+        .U32 => { for i in 0..n { out[i] = std.bytes.load_u32_le(d, i * 4).to_u64() } },
+        .I8 => {
+            for i in 0..n {
+                let v = d[i].to_i8().to_i64().to_u64()
+                out[i] = v
+                any = any | v
+            }
+        },
+        .I16 => {
+            for i in 0..n {
+                let v = std.bytes.load_i16_le(d, i * 2).to_i64().to_u64()
+                out[i] = v
+                any = any | v
+            }
+        },
+        .I32 => {
+            for i in 0..n {
+                let v = std.bytes.load_i32_le(d, i * 4).to_i64().to_u64()
+                out[i] = v
+                any = any | v
+            }
+        },
+        _ => {
+            for i in 0..n {
+                let v = std.bytes.load_u64_le(d, i * 8)
+                out[i] = v
+                any = any | v
+            }
+        },
+    }
+    any >> 63 == 0
+}
+
+/// Sets the validity of `a` from child `i`.
+priv fn kid_valid(c: Ctx, n: Node, i: u64, rows: u64, lo: u64, cnt: u64, mut a: Arr, mut pool: Pool) fails { Error } {
+    let v = kid(c, n, i, DType { kind: Kind.Bool }, rows, lo, cnt, mut pool)?
+    let Arr { data, off, .. } = move v
+    a.nulls = true
+    a.valid = move data
+    a.voff = off
+}
+
+/// Sets the validity of `a` when the node has a child after the first `first`.
+priv fn maybe_valid(
+    c: Ctx, n: Node, first: u64, rows: u64, lo: u64, cnt: u64, mut a: Arr, mut pool: Pool,
+) fails { Error } {
+    if n.kids.n == first { return }
+    if n.kids.n != first + 1 { fail bad("${n.kids.n} children, want $first or ${first + 1}") }
+    kid_valid(c, n, first, rows, lo, cnt, mut a, mut pool)?
+}
+
+/// Where buffer `i` of a node is in the file.
+@derive(Copy)
+pub struct Loc { at: u64, len: u64 }
+
+pub fn Node.buf(n: Node, c: Ctx, i: u64) -> Loc fails { Error } {
+    if i >= n.bufs.n { fail bad("buffer $i is missing, there are ${n.bufs.n}") }
+    let k = n.bufs.u16(i)
+    if 2 * k >= c.bufs.len() { fail bad("buffer $k is missing, the array has ${c.bufs.len() / 2}") }
+    Loc { at: c.bufs[2 * k], len: c.bufs[2 * k + 1] }
+}
+
+pub fn Node.bytes(n: Node, c: Ctx, i: u64) -> [u8] from { c } fails { Error } {
+    let l = n.buf(c, i)?
+    c.env.file[l.at..l.at + l.len]
+}
+
+pub fn Node.shape(n: Node, bufs: u64, kids: u64) fails { Error } {
+    if n.bufs.n != bufs || n.kids.n != kids {
+        fail bad("${n.enc} has ${n.bufs.n} buffers and ${n.kids.n} children, want $bufs and $kids")
+    }
+}
+
+priv fn want_kind(t: DType, k: Kind) fails { Error } { if t.kind != k { fail bad("a $k array for a ${t.kind} column") } }
+
+/// The bits per value of an integer column.
+priv fn int_bits(t: DType) -> u64 fails { Error } {
+    if t.kind != Kind.Prim || t.ptype.float() { fail bad("an integer encoding for a column that has none") }
+    t.ptype.width() * 8
+}
+
+priv fn prim_arr(w: u64, len: u64, move data: Data) -> Arr { Arr { kind: Kind.Prim, len, width: w, data: move data } }
+
+priv fn dec_primitive(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Prim)?
+    let w = t.ptype.width()
+    let l = n.buf(c, 0)?
+    if l.len != rows * w { fail bad("${l.len} bytes for $rows values of $w bytes") }
+    let a = prim_arr(w, cnt, Data { src: Where.File, at: l.at + lo * w, len: cnt * w })
+    maybe_valid(c, n, 0, rows, lo, cnt, mut a, mut pool)?
+    a
+}
+
+priv fn dec_bool(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Bool)?
+    let off = Msg.read(n.meta)?.num[1]
+    if off >= 8 { fail bad("a bit offset of $off") }
+    let l = n.buf(c, 0)?
+    if l.len * 8 < off + rows { fail bad("${l.len} bytes for $rows bits") }
+    let a = Arr { kind: Kind.Bool, len: cnt, data: Data { src: Where.File, at: l.at, len: l.len }, off: off + lo }
+    maybe_valid(c, n, 0, rows, lo, cnt, mut a, mut pool)?
+    a
+}
+
+priv fn dec_bytebool(c: Ctx, n: Node, t: DType, rows: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Bool)?
+    let from = n.bytes(c, 0)?
+    if from.len() < rows { fail bad("${from.len()} bytes for $rows values") }
+    let bits = pool.zeros((rows + 7) / 8)
+    for i in 0..rows { if from[i] != 0 { set_bit(mut bits, i) } }
+    let a = Arr { kind: Kind.Bool, len: rows, data: Data.owned(move bits, (rows + 7) / 8) }
+    maybe_valid(c, n, 0, rows, 0, rows, mut a, mut pool)?
+    a
+}
+
+priv fn dec_decimal(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Decimal)?
+    let k = Msg.read(n.meta)?.num[1]
+    if k > 5 { fail bad("decimal storage $k") }
+    let w = 1u64 << k
+    let l = n.buf(c, 0)?
+    if l.len != rows * w { fail bad("${l.len} bytes for $rows decimals of $w bytes") }
+    let a = Arr { kind: Kind.Decimal, len: cnt, width: w, data: Data { src: Where.File, at: l.at + lo * w, len: cnt * w } }
+    maybe_valid(c, n, 0, rows, lo, cnt, mut a, mut pool)?
+    a
+}
+
+priv fn dec_decimal_parts(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Decimal)?
+    let m = Msg.read(n.meta)?
+    let p = m.int_type(1)?
+    if !p.signed() { fail bad("the top part of a decimal is unsigned") }
+    if m.num[2] != 0 { fail unsupported("decimals in more than one part") }
+    n.shape(0, 1)?
+    let a = kid(c, n, 0, prim_type(p), rows, lo, cnt, mut pool)?
+    a.kind = Kind.Decimal
+    a
+}
+
+priv fn dec_ext(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Extension)?
+    n.shape(0, 1)?
+    kid(c, n, 0, t.kids[0], rows, lo, cnt, mut pool)?
+}
+
+/// Packed values, plus `add` when there is one: adding while unpacking saves a pass.
+priv fn dec_bitpacked(
+    c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, add: Option<u64>, mut pool: Pool,
+) -> Arr fails { Error } {
+    let bits = int_bits(t)?
+    let size = bits / 8
+    let m = Msg.read(n.meta)?
+    let w = m.num[1]
+    let off = m.num[2]
+    if w > bits { fail bad("$w bits per value of $bits bits") }
+    if off >= BLOCK { fail bad("a block offset of $off") }
+    if n.bufs.n != 1 { fail bad("${n.bufs.n} buffers, want 1") }
+    let src = n.bytes(c, 0)?
+    let want = (rows + off + BLOCK - 1) / BLOCK * ROW * w
+    if src.len() != want { fail bad("${src.len()} bytes for $rows values of $w bits, want $want") }
+    let first = (lo + off) / BLOCK
+    let last = if cnt == 0 { first } else { (lo + off + cnt + BLOCK - 1) / BLOCK }
+    let out = pool.take((last - first) * BLOCK * size)
+    let fused = add.is_some() && w < bits && !m.has_blob(3)
+    let r = repeat(add ?? 0, bits)
+    for b in first..last {
+        unpack_block(mut out, (b - first) * BLOCK * size, src, b * ROW * w, w, bits, if fused { r } else { 0 })
+    }
+    let a = prim_arr(size, cnt, Data { own: move out, at: (lo + off) % BLOCK * size, len: cnt * size })
+    let kids: u64 = 0
+    if m.has_blob(3) {
+        let pm = PatchMeta.read(m.blob(3))?
+        let p = Patches.open(c, n, 0, pm, t, rows, mut pool)?
+        p.apply(c.env, lo, cnt, size, mut a)?
+        kids = p.kids
+        p.done(mut pool)
+    }
+    maybe_valid(c, n, kids, rows, lo, cnt, mut a, mut pool)?
+    if add.is_some() && !fused { add_to(mut a, bits, r) }
+    a
+}
+
+/// Adds to every value of an array that owns its bytes.
+priv fn add_to(mut a: Arr, bits: u64, r: u64) {
+    let from = a.data.at
+    let to = from + (a.data.len + 7) / 8 * 8
+    add_const(mut a.data.own[from..to], bits, r)
+}
+
+/// The values that did not fit an encoding, and where they go.
+@derive(Copy)
+pub struct PatchMeta { len: u64, off: u64, indexes: PType, chunked: bool }
+
+pub fn PatchMeta.read(b: [u8]) -> PatchMeta fails { Error } {
+    let m = Msg.read(b)?
+    let indexes = m.int_type(3)?
+    if indexes.signed() { fail bad("patch indexes are signed") }
+    PatchMeta { len: m.count(1)?, off: m.count(2)?, indexes, chunked: m.has_num(5) }
+}
+
+pub struct Patches { rows: Vec<u64>, n: u64, values: Arr, kids: u64 }
+
+/// Reads the patches in the children from `first`. `rows` are then rows of the array.
+pub fn Patches.open(
+    c: Ctx, n: Node, first: u64, m: PatchMeta, t: DType, rows: u64, mut pool: Pool,
+) -> Patches fails { Error } {
+    let kids: u64 = if m.chunked { 3 } else { 2 }
+    if n.kids.n < first + kids { fail bad("patches need $kids children") }
+    let at = kid_ints(c, n, first, "patch indexes", m.indexes, m.len, 0, m.len, mut pool)?
+    for k in 0..m.len {
+        if at[k] < m.off || at[k] - m.off >= rows { fail bad("a patch at row ${at[k]}, past the $rows rows") }
+        at[k] = at[k] - m.off
+    }
+    let values = kid(c, n, first + 1, t, m.len, 0, m.len, mut pool)?
+    Patches { rows: move at, n: m.len, values: move values, kids }
+}
+
+pub fn Patches.done(move p: Patches, mut pool: Pool) {
+    let Patches { rows, values, .. } = move p
+    pool.give_words(move rows)
+    pool.give(move values)
+}
+
+/// Writes the patches of rows `lo..lo + cnt` over the values of `a`, which owns its bytes.
+pub fn Patches.apply(p: Patches, env: Env, lo: u64, cnt: u64, w: u64, mut a: Arr) fails { Error } {
+    let from = p.values.data.of(env)
+    let base = a.data.at
+    for k in 0..p.n {
+        if p.values.nulls && p.values.is_null(env, k) { fail bad("patch $k is null") }
+        let r = p.rows[k]
+        if r < lo || r - lo >= cnt { continue }
+        store_word(mut a.data.own, base + (r - lo) * w, w * 8, load_word(from, k * w, w * 8))
+    }
+}
+
+priv fn dec_for(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    let bits = int_bits(t)?
+    n.shape(0, 1)?
+    let ref_bits = Scalar.read(n.meta, 0)?.bits(t.ptype)?
+    let ks = n.kids
+    let kt = ks.table(0)?
+    let k = Node.open(c, kt, n.depth + 1)?
+    if k.enc == Enc.BitPacked { return dec_bitpacked(c, k, t, rows, lo, cnt, .Some(ref_bits), mut pool)? }
+    let a = owned(decode(c, k, t, rows, lo, cnt, mut pool)?, c.env, mut pool)
+    add_to(mut a, bits, repeat(ref_bits, bits))
+    a
+}
+
+/// The same array with values that can be written.
+priv fn owned(move a: Arr, env: Env, mut pool: Pool) -> Arr {
+    a.data = grab(mut a.data).writable(env, mut pool)
+    a
+}
+
+priv fn dec_zigzag(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    let bits = int_bits(t)?
+    n.shape(0, 1)?
+    let u: PType = match t.ptype {
+        .I8 => .U8,
+        .I16 => .U16,
+        .I32 => .U32,
+        .I64 => .U64,
+        _ => fail bad("zigzag for an unsigned column"),
+    }
+    let a = owned(kid(c, n, 0, prim_type(u), rows, lo, cnt, mut pool)?, c.env, mut pool)
+    let from = a.data.at
+    let to = from + (a.data.len + 7) / 8 * 8
+    unzigzag_all(mut a.data.own[from..to], bits)
+    a
+}
+
+/// The first value of a sequence, and what is added to get the next one.
+priv fn sequence_of(n: Node, t: DType) -> (u64, u64) fails { Error } {
+    n.shape(0, 0)?
+    let m = Msg.read(n.meta)?
+    if !m.has_blob(1) || !m.has_blob(2) { fail bad("a sequence without its base or its step") }
+    let base = Scalar.read(m.blob(1), 0)?.bits(t.ptype)?
+    let step: u64 = match Scalar.read(m.blob(2), 0)? {
+        .Int { v } => v.to_u64(),
+        .Uint { v } => v,
+        _ => fail bad("the step of a sequence is not an integer"),
+    }
+    (base, step)
+}
+
+@overflow(wrap)
+priv fn dec_sequence(n: Node, t: DType, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    let bits = int_bits(t)?
+    let (base, step) = sequence_of(n, t)?
+    let w = bits / 8
+    let out = pool.take(cnt * w)
+    let v = base + lo * step
+    match w {
+        8 => {
+            let x = std.simd.u64x8.from_array([
+                v, v + step, v + 2 * step, v + 3 * step, v + 4 * step, v + 5 * step, v + 6 * step, v + 7 * step,
+            ])
+            let next = std.simd.u64x8.splat(8 * step)
+            // The last vector can go past the values, in the padding of the buffer.
+            for i in 0..(cnt + 7) / 8 {
+                std.simd.u64x8.store(x, mut out, i * 64)
+                x = x + next
+            }
+        },
+        4 => { for i in 0..cnt { std.bytes.store_u32_le_slice(mut out, i * 4, (v + i * step).to_u32()) } },
+        _ => { for i in 0..cnt { store_word(mut out, i * w, bits, v + i * step) } },
+    }
+    prim_arr(w, cnt, Data.owned(move out, cnt * w))
+}
+
+priv fn dec_constant(c: Ctx, n: Node, t: DType, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    if n.bufs.n != 1 { fail bad("${n.bufs.n} buffers, want 1") }
+    scalar_arr(Scalar.read(n.bytes(c, 0)?, 0)?, t.storage(), cnt, mut pool)?
+}
+
+/// `n` times the value `s`.
+priv fn scalar_arr(s: Scalar, t: DType, n: u64, mut pool: Pool) -> Arr fails { Error } {
+    let none = Env { file: b"", dicts: [] }
+    if s is .Null {
+        if !t.nullable && t.kind != Kind.Null { fail bad("a null for a column that has none") }
+        let idx: Vec<u64> = Vec.filled(n, NO_ROW)
+        return take(empty_arr(t), none, idx, mut pool)?
+    }
+    match t.kind {
+        .Bool => {
+            let on = match s { .Bool { v } => v, _ => fail bad("a constant that is not a bool") }
+            let len = (n + 7) / 8
+            let out = pool.take(len)
+            std.slice.fill(mut out[0..len], if on { 255 } else { 0 })
+            Arr { kind: Kind.Bool, len: n, data: Data.owned(move out, len) }
+        },
+        .Prim => {
+            let w = t.ptype.width()
+            let r = repeat(s.bits(t.ptype)?, w * 8)
+            let out = pool.take(n * w)
+            for i in 0..(n * w + 7) / 8 { std.bytes.store_u64_le_slice(mut out, i * 8, r) }
+            prim_arr(w, n, Data.owned(move out, n * w))
+        },
+        .Decimal => {
+            let v: [u8] = match s { .Bytes { v } => v, _ => fail bad("a constant that is not a decimal") }
+            let w = v.len()
+            if w != 1 && w != 2 && w != 4 && w != 8 && w != 16 && w != 32 { fail bad("a decimal of $w bytes") }
+            let out = pool.take(n * w)
+            for i in 0..n { out.copy_from_slice(i * w, v, 0, w) }
+            Arr { kind: Kind.Decimal, len: n, width: w, data: Data.owned(move out, n * w) }
+        },
+        .Utf8 | .Binary => {
+            let v: [u8] = match s {
+                .Text { v } => v,
+                .Bytes { v } => v,
+                _ => fail bad("a constant that is not text"),
+            }
+            if t.kind == Kind.Utf8 { let _ = utf8(v)? }
+            let out = pool.take(v.len())
+            out.copy_from_slice(0, v, 0, v.len())
+            let spans = pool.words(n)
+            for i in 0..n { spans[i] = span(0, v.len()) }
+            Arr { kind: t.kind, len: n, data: Data.owned(move out, v.len()), spans: move spans }
+        },
+        .List | .Map | .FixedSizeList => {
+            let v: [Scalar] = match s { .List { v } => v, _ => fail bad("a constant that is not a list") }
+            if t.kind == Kind.FixedSizeList && v.len() != t.size { fail bad("a list of ${v.len()} elements, want ${t.size}") }
+            let parts: Vec<Arr> = []
+            for x in v { parts.push(scalar_arr(x, t.kids[0].storage(), 1, mut pool)?) }
+            let one = empty_arr(t)
+            one.kids[0] = concat(move parts, empty_arr(t.kids[0]), none, mut pool)?
+            one.len = 1
+            if t.kind != Kind.FixedSizeList { one.spans = [span(0, v.len())] }
+            if v.len() > 0 && n > (1u64 << 32) / v.len() { fail bad("$n lists of ${v.len()} elements") }
+            let idx: Vec<u64> = Vec.filled(n, 0)
+            take(one, none, idx, mut pool)?
+        },
+        _ => fail unsupported("a constant ${t.kind}"),
+    }
+}
+
+priv fn dec_dict(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    let m = Msg.read(n.meta)?
+    n.shape(0, 2)?
+    let codes = kid(c, n, 0, prim_type(m.int_type(2)?), rows, lo, cnt, mut pool)?
+    let vlen = m.count(1)?
+    let values = kid(c, n, 1, t, vlen, 0, vlen, mut pool)?
+    gather_owned(move values, move codes, c.env, mut pool)?
+}
+
+/// `gather` for values nobody else needs: text stays where it is.
+priv fn gather_owned(move values: Arr, move codes: Arr, env: Env, mut pool: Pool) -> Arr fails { Error } {
+    let a = gather(values, move codes, env, .None, mut pool)?
+    if a.kind == Kind.Utf8 || a.kind == Kind.Binary { a.data = grab(mut values.data) }
+    pool.give(move values)
+    a
+}
+
+/// Value `codes[i]` for each `i`. Text is not copied: with a dictionary id the result points to
+/// the values of that dictionary, without one the caller gives the result its bytes.
+priv fn gather(values: Arr, move codes: Arr, env: Env, id: Option<u64>, mut pool: Pool) -> Arr fails { Error } {
+    let n = codes.len
+    let w = codes.width
+    if codes.nulls {
+        if values.len == 0 {
+            for i in 0..n { if !codes.is_null(env, i) { fail bad("a code in an empty dictionary") } }
+            let idx: Vec<u64> = Vec.filled(n, NO_ROW)
+            return take(values, env, idx, mut pool)?
+        }
+        // The code of a null can be anything.
+        codes = owned(move codes, env, mut pool)
+        let at = codes.data.at
+        for i in 0..n { if codes.is_null(env, i) { store_word(mut codes.data.own, at + i * w, w * 8, 0) } }
+    }
+    if w == 1 && values.kind != Kind.Bool {
+        // One loop is enough for codes of 1 and 2 bytes.
+        let wide = pool.take(n * 2)
+        let from = codes.data.of(env)[0..n]
+        for i in 0..n { std.bytes.store_u16_le_slice(mut wide, i * 2, from[i].to_u16()) }
+        let Data { own, .. } = std.mem.replace(mut codes.data, Data.owned(move wide, n * 2))
+        pool.give_bytes(move own)
+        codes.width = 2
+        w = 2
+    }
+    let cd = codes.data.of(env)
+    if n > 0 && max_code(cd, n, w) >= values.len { fail bad("a code past the ${values.len} values of its dictionary") }
+    let out = Arr { kind: values.kind, len: n, width: values.width }
+    match values.kind {
+        .Prim => {
+            let vw = values.width
+            let to = pool.take(n * vw)
+            let vd = values.data.of(env)
+            if w == 2 && values.len <= SMALL && n >= SMALL / 2 {
+                let table: Vec<u64> = Vec.filled(SMALL, 0)
+                for i in 0..values.len { table[i] = load_word(vd, i * vw, vw * 8) }
+                match vw {
+                    1 => lookup(cd, n, table) { i, v => to[i] = v.to_u8() },
+                    2 => lookup(cd, n, table) { i, v => std.bytes.store_u16_le_slice(mut to, i * 2, v.to_u16()) },
+                    4 => lookup(cd, n, table) { i, v => std.bytes.store_u32_le_slice(mut to, i * 4, v.to_u32()) },
+                    _ => lookup(cd, n, table) { i, v => std.bytes.store_u64_le_slice(mut to, i * 8, v) },
+                }
+            } else {
+                match w {
+                    2 => gather_fixed(n, vd, vw, mut to) { i => std.bytes.load_u16_le(cd, i * 2).to_u64() },
+                    4 => gather_fixed(n, vd, vw, mut to) { i => std.bytes.load_u32_le(cd, i * 4).to_u64() },
+                    _ => gather_fixed(n, vd, vw, mut to) { i => std.bytes.load_u64_le(cd, i * 8) },
+                }
+            }
+            out.data = Data.owned(move to, n * vw)
+        },
+        .Utf8 | .Binary => {
+            let to = pool.words(n)
+            let vs = values.spans[values.at..values.at + values.len]
+            if w == 2 && values.len <= SMALL && n >= SMALL / 2 {
+                let table: Vec<u64> = Vec.filled(SMALL, 0)
+                for i in 0..values.len { table[i] = vs[i] }
+                lookup(cd, n, table) { i, v => to[i] = v }
+            } else {
+                for i in 0..n { to[i] = vs[load_word(cd, i * w, w * 8)] }
+            }
+            out.spans = move to
+            if id is .Some(d) { out.data = Data { src: Where.Dict { id: d }, len: values.data.len } }
+        },
+        _ => {
+            let idx: Vec<u64> = Vec.with_capacity(n)
+            for i in 0..n { idx.push(if codes.nulls && codes.is_null(env, i) { NO_ROW } else { load_word(cd, i * w, w * 8) }) }
+            pool.give(move codes)
+            return take(values, env, idx, mut pool)?
+        },
+    }
+    if values.nulls && count_valid(values, env) < values.len {
+        // 1 for the values that are not null, by code. The codes of null rows are 0.
+        let on: Vec<u8> = Vec.zeroed_u8(values.len)
+        let from = values.valid.of(env)
+        for k in 0..values.len { if bit(from, values.voff + k) { on[k] = 1 } }
+        let size = (n + 7) / 8
+        let bits = pool.take(size)
+        for b in 0..size {
+            let x: u8 = 0
+            for j in 0..std.num.min(8, n - b * 8) { x = x | (on[load_word(cd, (b * 8 + j) * w, w * 8)] << j.to_u8()) }
+            bits[b] = x
+        }
+        if codes.nulls { for i in 0..n { if codes.is_null(env, i) { clear_bit(mut bits, i) } } }
+        out.nulls = true
+        out.valid = Data.owned(move bits, size)
+    } else if codes.nulls {
+        out.nulls = true
+        out.valid = grab(mut codes.valid)
+        out.voff = codes.voff
+    }
+    pool.give(move codes)
+    out
+}
+
+/// Gives `put` the entry of a table of `SMALL` for each code of 2 bytes.
+@inline(always)
+priv fn lookup(cd: [u8], n: u64, table: [u64], put: (u64, u64) -> ()) {
+    let t = table[0..SMALL]
+    let c = cd[0..n * 2]
+    for i in 0..n { put(i, t[(std.bytes.load_u16_le(c, i * 2) & 4095).to_u64()]) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gather_fixed(n: u64, vd: [u8], vw: u64, mut to: [u8], code: u64 -> u64 from { code }) {
+    for i in 0..n {
+        let k = code(i)
+        store_word(mut to, i * vw, vw * 8, load_word(vd, k * vw, vw * 8))
+    }
+}
+
+priv fn dec_runend(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    let m = Msg.read(n.meta)?
+    let p = m.int_type(1)?
+    let runs = m.count(2)?
+    let off = m.count(3)?
+    n.shape(0, 2)?
+    let ends = kid_ints(c, n, 0, "run ends", p, runs, 0, runs, mut pool)?
+    for i in 1..std.num.max(runs, 1) { if ends[i] <= ends[i - 1] { fail bad("run $i ends before the one before it") } }
+    if rows > 0 && (runs == 0 || ends[runs - 1] < off + rows) { fail bad("the runs end before row $rows") }
+    let values = kid(c, n, 1, t, runs, 0, runs, mut pool)?
+    let codes = pool.take(cnt * 4)
+    let run: u64 = 0
+    let row: u64 = 0
+    while row < cnt {
+        while ends[run] <= off + lo + row { run += 1 }
+        let end = std.num.min(ends[run] - off - lo, cnt)
+        let r = run.to_u32()
+        for i in row..end { std.bytes.store_u32_le_slice(mut codes, i * 4, r) }
+        row = end
+    }
+    pool.give_words(move ends)
+    gather_owned(move values, prim_arr(4, cnt, Data.owned(move codes, cnt * 4)), c.env, mut pool)?
+}
+
+priv fn dec_sparse(c: Ctx, n: Node, t: DType, rows: u64, mut pool: Pool) -> Arr fails { Error } {
+    let m = Msg.read(n.meta)?
+    if !m.has_blob(1) { fail bad("a sparse array without patches") }
+    n.shape(1, 2)?
+    let fill = scalar_arr(Scalar.read(n.bytes(c, 0)?, 0)?, t.storage(), 1, mut pool)?
+    let pm = PatchMeta.read(m.blob(1))?
+    pm.chunked = false
+    let p = Patches.open(c, n, 0, pm, t, rows, mut pool)?
+    let codes = pool.zeros(rows * 8)
+    for k in 0..p.n { std.bytes.store_u64_le_slice(mut codes, p.rows[k] * 8, k + 1) }
+    let Patches { rows: at, values, .. } = move p
+    pool.give_words(move at)
+    let all = concat([move fill, move values], empty_arr(t), c.env, mut pool)?
+    gather_owned(move all, prim_arr(8, rows, Data.owned(move codes, rows * 8)), c.env, mut pool)?
+}
+
+priv fn dec_alp(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    let double = t.ptype == PType.F64
+    if t.kind != Kind.Prim || (!double && t.ptype != PType.F32) { fail bad("ALP for a column that is not a float") }
+    let m = Msg.read(n.meta)?
+    let top: u64 = if double { 18 } else { 10 }
+    if m.num[1] > top || m.num[2] > top { fail bad("ALP exponents ${m.num[1]} and ${m.num[2]}") }
+    if n.bufs.n != 0 { fail bad("${n.bufs.n} buffers, want 0") }
+    let a = owned(kid(c, n, 0, prim_type(if double { PType.I64 } else { PType.I32 }), rows, lo, cnt, mut pool)?, c.env, mut pool)
+    let from = a.data.at
+    let to = from + a.data.len
+    if double { alp64(mut a.data.own[from..to], m.num[1], m.num[2]) } else { alp32(mut a.data.own[from..to], m.num[1], m.num[2]) }
+    if !m.has_blob(3) {
+        if n.kids.n != 1 { fail bad("${n.kids.n} children, want 1") }
+        return a
+    }
+    let p = Patches.open(c, n, 1, PatchMeta.read(m.blob(3))?, t, rows, mut pool)?
+    p.apply(c.env, lo, cnt, t.ptype.width(), mut a)?
+    p.done(mut pool)
+    a
+}
+
+@overflow(wrap)
+priv fn dec_alprd(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    let double = t.ptype == PType.F64
+    if t.kind != Kind.Prim || (!double && t.ptype != PType.F32) { fail bad("ALP-RD for a column that is not a float") }
+    let bits: u64 = if double { 64 } else { 32 }
+    let m = Msg.read(n.meta)?
+    let dict: Vec<u64> = []
+    let at: u64 = 0
+    while pb_next(n.meta, mut at)? is .Some(f) {
+        if f.num != 3 { continue }
+        if f.wire == Wire.Varint { dict.push(f.u) }
+        if f.wire == Wire.Bytes {
+            let p: u64 = 0
+            while p < f.b.len() { dict.push(pb_varint(f.b, mut p)?) }
+        }
+    }
+    let right_bits = m.num[1]
+    if right_bits > bits { fail bad("$right_bits right bits in $bits") }
+    if m.num[2] > dict.len() { fail bad("a dictionary of ${m.num[2]} codes, ${dict.len()} are stored") }
+    dict.truncate(m.num[2])
+    for d in dict { if d > 0xffff { fail bad("a dictionary code past 16 bits") } }
+    let lp = m.int_type(4)?
+    if lp.signed() { fail bad("signed left parts") }
+    let left = kid(c, n, 0, prim_type(lp), rows, lo, cnt, mut pool)?
+    let a = owned(kid(c, n, 1, prim_type(if double { PType.U64 } else { PType.U32 }), rows, lo, cnt, mut pool)?, c.env, mut pool)
+    let base = a.data.at
+    let w = bits / 8
+    let codes = pool.words(cnt)
+    let k = dict.len()
+    if k <= 8 && left.width == 2 && (k == 8 || !left.nulls) && max_code(left.data.of(c.env), cnt, 2) < k {
+        let high: [u64; 8] = [0; 8]
+        for i in 0..k { high[i] = shl(dict[i], right_bits) }
+        let l = left.data.of(c.env)[0..cnt * 2]
+        let to = base + cnt * w
+        if double {
+            or_high(mut a.data.own[base..to], 8, l, high)
+        } else {
+            or_high(mut a.data.own[base..to], 4, l, high)
+        }
+    } else {
+        let _ = widen(left.data.of(c.env), lp, cnt, mut codes)
+        for i in 0..cnt {
+            let code = codes[i]
+            if code >= k {
+                if left.nulls && left.is_null(c.env, i) { continue }
+                fail bad("left code $code, the dictionary has $k")
+            }
+            let low = load_word(a.data.own, base + i * w, bits)
+            store_word(mut a.data.own, base + i * w, bits, low | shl(dict[code], right_bits))
+        }
+    }
+    if m.has_blob(5) {
+        let p = Patches.open(c, n, 2, PatchMeta.read(m.blob(5))?, prim_type(lp), rows, mut pool)?
+        let from = p.values.data.of(c.env)
+        let lw = lp.width()
+        for j in 0..p.n {
+            if p.values.nulls && p.values.is_null(c.env, j) { fail bad("patch $j is null") }
+            let r = p.rows[j]
+            if r < lo || r - lo >= cnt { continue }
+            let q = base + (r - lo) * w
+            let low = load_word(a.data.own, q, bits) & low_mask(right_bits)
+            store_word(mut a.data.own, q, bits, low | shl(load_word(from, j * lw, lw * 8), right_bits))
+        }
+        p.done(mut pool)
+    } else if n.kids.n != 2 {
+        fail bad("${n.kids.n} children, want 2")
+    }
+    pool.give_words(move codes)
+    if left.nulls {
+        a.nulls = true
+        a.valid = grab(mut left.valid)
+        a.voff = left.voff
+    }
+    pool.give(move left)
+    a
+}
+
+/// Puts the left parts of ALP-RD over the right ones. The codes are less than 8.
+@inline(always)
+@overflow(wrap)
+priv fn or_high(mut d: [u8], w: u64, codes: [u8], high: [u64]) {
+    let h = high[0..8]
+    for i in 0..codes.len() / 2 {
+        let v = h[(std.bytes.load_u16_le(codes, i * 2) & 7).to_u64()]
+        let low = load_word(d, i * w, w * 8)
+        store_word(mut d, i * w, w * 8, low | v)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn shl(v: u64, n: u64) -> u64 { if n >= 64 { 0 } else { v << n } }
+
+@overflow(wrap)
+priv fn dec_datetimeparts(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    let ticks = t.ticks()?.to_i64()
+    n.shape(0, 3)?
+    let m = Msg.read(n.meta)?
+    let out = pool.zeros(cnt * 8)
+    let a = prim_arr(8, cnt, Data {})
+    for k in 0..3 {
+        let p = m.int_type(k + 1)?
+        let part = kid(c, n, k, prim_type(p), rows, lo, cnt, mut pool)?
+        if part.nulls && k > 0 { fail bad("nulls in the seconds of timestamps") }
+        let from = part.data.of(c.env)
+        let bits = p.width() * 8
+        let cut = (64 - bits).to_i64()
+        let unit = match k { 0 => 86400 * ticks, 1 => ticks, _ => 1 }
+        for i in 0..cnt {
+            let v = load_word(from, i * bits / 8, bits).to_i64()
+            if p.signed() { v = (v << cut) >> cut }
+            let sum = std.bytes.load_i64_le(out, i * 8) + v * unit
+            std.bytes.store_u64_le_slice(mut out, i * 8, sum.to_u64())
+        }
+        if part.nulls {
+            a.nulls = true
+            a.valid = grab(mut part.valid)
+            a.voff = part.voff
+        }
+        pool.give(move part)
+    }
+    a.data = Data.owned(move out, cnt * 8)
+    a
+}
+
+priv fn dec_rle(c: Ctx, n: Node, t: DType, rows: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Prim)?
+    let m = Msg.read(n.meta)?
+    let vlen = m.count(1)?
+    let ilen = m.count(2)?
+    let ip = m.int_type(3)?
+    if ip != PType.U8 && ip != PType.U16 { fail bad("run indexes are not u8 or u16") }
+    let olen = m.count(4)?
+    let op = m.int_type(5)?
+    let off = m.count(6)?
+    n.shape(0, 3)?
+    if ilen % BLOCK != 0 || off > ilen || rows > ilen - off { fail bad("$ilen run indexes for $rows rows from $off") }
+    if olen != ilen / BLOCK || ilen < vlen { fail bad("$olen offsets and $vlen values for $ilen run indexes") }
+    let values = kid(c, n, 0, t, vlen, 0, vlen, mut pool)?
+    let idx = kid(c, n, 1, prim_type(ip), ilen, 0, ilen, mut pool)?
+    let offs = kid_ints(c, n, 2, "run offsets", op, olen, 0, olen, mut pool)?
+    let w = t.ptype.width()
+    let out = pool.take(rows * w)
+    let from = values.data.of(c.env)
+    let ib = idx.data.of(c.env)
+    let iw = ip.width()
+    for b in off / BLOCK..(off + rows + BLOCK - 1) / BLOCK {
+        if offs[b] < offs[0] { fail bad("run offsets decrease") }
+        let start = offs[b] - offs[0]
+        let end = if b + 1 < olen { std.num.max(offs[b + 1], offs[0]) - offs[0] } else { vlen }
+        if end > vlen || start >= end { fail bad("block $b has values $start to $end, there are $vlen") }
+        for p in std.num.max(b * BLOCK, off)..std.num.min((b + 1) * BLOCK, off + rows) {
+            let i: u64 = if idx.nulls && idx.is_null(c.env, p) { 0 } else { load_word(ib, p * iw, iw * 8) }
+            if i >= end - start { fail bad("run index $i, the block has ${end - start} values") }
+            store_word(mut out, (p - off) * w, w * 8, load_word(from, (start + i) * w, w * 8))
+        }
+    }
+    let a = prim_arr(w, rows, Data.owned(move out, rows * w))
+    if idx.nulls {
+        a.nulls = true
+        a.valid = grab(mut idx.valid)
+        a.voff = idx.voff + off
+    }
+    pool.give_words(move offs)
+    pool.give(move idx)
+    pool.give(move values)
+    a
+}
+
+@overflow(wrap)
+priv fn dec_delta(c: Ctx, n: Node, t: DType, rows: u64, mut pool: Pool) -> Arr fails { Error } {
+    let bits = int_bits(t)?
+    let w = bits / 8
+    let m = Msg.read(n.meta)?
+    let dlen = m.count(1)?
+    let off = m.count(2)?
+    n.shape(0, 2)?
+    if dlen % BLOCK != 0 || off >= BLOCK || off > dlen || rows > dlen - off { fail bad("$dlen deltas for $rows rows from $off") }
+    let lanes = BLOCK / bits
+    let blen = dlen / BLOCK * lanes
+    let bases = kid(c, n, 0, prim_type(t.ptype), blen, 0, blen, mut pool)?
+    let deltas = kid(c, n, 1, prim_type(t.ptype), dlen, 0, dlen, mut pool)?
+    let out = pool.take(dlen * w)
+    let bb = bases.data.of(c.env)
+    let db = deltas.data.of(c.env)
+    for b in 0..dlen / BLOCK {
+        for lane in 0..lanes {
+            let v = load_word(bb, (b * lanes + lane) * w, bits)
+            for row in 0..bits {
+                let p = FL_ORDER[row / 8] * 16 + row % 8 * 128 + lane
+                v += load_word(db, (b * BLOCK + p) * w, bits)
+                store_word(mut out, (b * BLOCK + untranspose(p)) * w, bits, v)
+            }
+        }
+    }
+    let a = prim_arr(w, rows, Data { own: move out, at: off * w, len: rows * w })
+    if deltas.nulls {
+        let valid = pool.zeros((dlen + 7) / 8)
+        let from = deltas.valid.of(c.env)
+        for i in 0..dlen { if bit(from, deltas.voff + i) { set_bit(mut valid, i / BLOCK * BLOCK + untranspose(i % BLOCK)) } }
+        a.nulls = true
+        a.valid = Data.owned(move valid, (dlen + 7) / 8)
+        a.voff = off
+    }
+    pool.give(move bases)
+    pool.give(move deltas)
+    a
+}
+
+/// Where the value at position `p` of a transposed block goes.
+priv fn untranspose(p: u64) -> u64 { p % 16 * 64 + FL_ORDER[p / 16 % 8] * 8 + p / 128 }

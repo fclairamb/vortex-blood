@@ -1,0 +1,321 @@
+namespace vortex
+
+priv fn want_text(t: DType) fails { Error } {
+    if t.kind != Kind.Utf8 && t.kind != Kind.Binary { fail bad("a text array for a ${t.kind} column") }
+}
+
+priv fn dec_varbin(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_text(t)?
+    let p = Msg.read(n.meta)?.int_type(1)?
+    if n.bufs.n != 1 { fail bad("${n.bufs.n} buffers, want 1") }
+    let l = n.buf(c, 0)?
+    let offs = kid_ints(c, n, 0, "text offsets", p, rows + 1, lo, cnt + 1, mut pool)?
+    spans_of(mut offs, cnt, l.len)?
+    let a = Arr { kind: t.kind, len: cnt, data: Data { src: Where.File, at: l.at, len: l.len }, spans: move offs }
+    maybe_valid(c, n, 1, rows, lo, cnt, mut a, mut pool)?
+    a
+}
+
+/// Views of 16 bytes: a length, then 12 bytes of text, or a prefix, a buffer and an offset.
+/// The buffers are all in the segment, so the values point into it.
+priv fn dec_varbinview(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_text(t)?
+    if n.bufs.n == 0 { fail bad("no buffer for the views") }
+    let nb = n.bufs.n - 1
+    let v = n.buf(c, nb)?
+    if v.len != rows * 16 { fail bad("${v.len} bytes for $rows views") }
+    if c.body > SPAN_MAX { fail unsupported("more than 4 GiB of text in one array") }
+    let bases: Vec<Loc> = Vec.with_capacity(nb)
+    for i in 0..nb { bases.push(n.buf(c, i)?) }
+    let views = c.env.file[v.at + lo * 16..v.at + (lo + cnt) * 16]
+    let spans = pool.words(cnt)
+    for i in 0..cnt {
+        let len = std.bytes.load_u32_le(views, i * 16).to_u64()
+        if len <= 12 {
+            spans[i] = span(v.at - c.base + (lo + i) * 16 + 4, len)
+            continue
+        }
+        let b = std.bytes.load_u32_le(views, i * 16 + 8).to_u64()
+        let off = std.bytes.load_u32_le(views, i * 16 + 12).to_u64()
+        if b >= nb { fail bad("view $i is in buffer $b, there are $nb") }
+        if off + len > bases[b].len { fail bad("view $i ends past its buffer") }
+        spans[i] = span(bases[b].at - c.base + off, len)
+    }
+    let a = Arr { kind: t.kind, len: cnt, data: Data { src: Where.File, at: c.base, len: c.body }, spans: move spans }
+    maybe_valid(c, n, 0, rows, lo, cnt, mut a, mut pool)?
+    a
+}
+
+/// The symbols of FSST: up to 255 strings of 1 to 8 bytes.
+pub struct Symbols { sym: Vec<u64>, len: Vec<u8>, n: u64 }
+
+pub fn Symbols.read(syms: [u8], lens: [u8]) -> Symbols fails { Error } {
+    let n = lens.len()
+    if n > 255 || syms.len() != n * 8 { fail bad("${syms.len()} bytes for $n symbols") }
+    let s = Symbols { sym: Vec.filled(256, 0), len: Vec.filled(256, 0), n }
+    for i in 0..n {
+        if lens[i] < 1 || lens[i] > 8 { fail bad("a symbol of ${lens[i]} bytes") }
+        s.sym[i] = std.bytes.load_u64_le(syms, i * 8)
+        s.len[i] = lens[i]
+    }
+    s
+}
+
+/// Decodes `codes` to `out[o..]` and returns where the text ends. It is past `end` when the
+/// codes are corrupt. `out` has `PAD` bytes after `end`.
+@overflow(wrap)
+pub fn Symbols.decode(s: Symbols, codes: [u8], mut out: [u8], start: u64, end: u64) -> u64 {
+    let wrong = end + 1
+    let low: u64 = 0x0101_0101_0101_0101
+    let high: u64 = 0x8080_8080_8080_8080
+    // A code `c` past the symbols makes `c + 256 - n` carry out of its byte.
+    let past = if s.n == 0 { 0 } else { (256 - s.n) * low }
+    let sym = s.sym[0..256]
+    let len = s.len[0..256]
+    let o = start
+    let i: u64 = 0
+    let n = codes.len()
+    while i < n {
+        if o > end { return wrong }
+        if i + 8 <= n && past != 0 {
+            let w = std.bytes.load_u64_le(codes, i)
+            let x = ~w
+            // No escape (255) in the next 8 codes.
+            if (x - low) & ~x & high == 0 {
+                if ((w & past) | ((w | past) & ((w & ~high) + (past & ~high)))) & high != 0 { return wrong }
+                let a = w & 255
+                std.bytes.store_u64_le_slice(mut out, o, sym[a])
+                o += len[a].to_u64()
+                let b = (w >> 8) & 255
+                std.bytes.store_u64_le_slice(mut out, o, sym[b])
+                o += len[b].to_u64()
+                let c = (w >> 16) & 255
+                std.bytes.store_u64_le_slice(mut out, o, sym[c])
+                o += len[c].to_u64()
+                let d = (w >> 24) & 255
+                std.bytes.store_u64_le_slice(mut out, o, sym[d])
+                o += len[d].to_u64()
+                let e = (w >> 32) & 255
+                std.bytes.store_u64_le_slice(mut out, o, sym[e])
+                o += len[e].to_u64()
+                let f = (w >> 40) & 255
+                std.bytes.store_u64_le_slice(mut out, o, sym[f])
+                o += len[f].to_u64()
+                let g = (w >> 48) & 255
+                std.bytes.store_u64_le_slice(mut out, o, sym[g])
+                o += len[g].to_u64()
+                let h = w >> 56
+                std.bytes.store_u64_le_slice(mut out, o, sym[h])
+                o += len[h].to_u64()
+                i += 8
+                continue
+            }
+        }
+        let k = codes[i].to_u64()
+        if k == 255 {
+            if i + 1 == n { return wrong }
+            out[o] = codes[i + 1]
+            o += 1
+            i += 2
+            continue
+        }
+        if k >= s.n { return wrong }
+        std.bytes.store_u64_le_slice(mut out, o, sym[k])
+        o += len[k].to_u64()
+        i += 1
+    }
+    o
+}
+
+priv fn dec_fsst(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_text(t)?
+    let m = Msg.read(n.meta)?
+    let lp = m.int_type(1)?
+    if n.bufs.n != 2 && n.bufs.n != 3 { fail bad("${n.bufs.n} buffers, want 2 or 3") }
+    let syms = Symbols.read(n.bytes(c, 0)?, n.bytes(c, 1)?)?
+    if n.bufs.n == 2 { return fsst_legacy(c, n, t, syms, lp, rows, lo, cnt, mut pool)? }
+    let codes = n.bytes(c, 2)?
+    let spans = kid_ints(c, n, 0, "text lengths", lp, rows, lo, cnt, mut pool)?
+    let offs = kid_ints(c, n, 1, "code offsets", m.int_type(2)?, rows + 1, lo, cnt + 1, mut pool)?
+    let total = text_spans(mut spans[0..cnt], offs, codes.len(), 8)?
+    let out = pool.take(total)
+    let end = syms.decode(codes[offs[0]..offs[cnt]], mut out, 0, total)
+    if end != total { fail bad("compressed text that does not have its declared length") }
+    pool.give_words(move offs)
+    let a = Arr { kind: t.kind, len: cnt, data: Data.owned(move out, total), spans: move spans }
+    maybe_valid(c, n, 2, rows, lo, cnt, mut a, mut pool)?
+    a
+}
+
+/// Turns the length of each value into its span, one after the other. `offs` are where the codes
+/// of each value start, and a code gives at most `per` bytes. Returns the total length.
+@overflow(wrap)
+priv fn text_spans(mut lens: [u64], offs: [u64], codes: u64, per: u64) -> u64 fails { Error } {
+    let n = lens.len()
+    let from = offs[0..n]
+    let to = offs[1..n + 1]
+    let o: u64 = 0
+    // The checks are gathered in these, and read once.
+    let wrong = to_flag(offs[n] > codes)
+    let long: u64 = 0
+    for i in 0..n {
+        let size = lens[i]
+        wrong = wrong | to_flag(from[i] > to[i])
+        long = long | to_flag(size > (to[i] - from[i]) * per) | to_flag(o + size > SPAN_MAX)
+        lens[i] = span(o & SPAN_MAX, size)
+        o += size & SPAN_MAX
+    }
+    if wrong != 0 { fail bad("code offsets that decrease, or go past the $codes codes") }
+    if long != 0 { fail bad("a text longer than what its codes hold") }
+    o
+}
+
+@inline(always)
+priv fn to_flag(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// The first form of FSST, with the codes in a child: they are not always in order.
+priv fn fsst_legacy(
+    c: Ctx, n: Node, t: DType, syms: Symbols, lp: PType, rows: u64, lo: u64, cnt: u64, mut pool: Pool,
+) -> Arr fails { Error } {
+    n.shape(2, 2)?
+    let codes = kid(c, n, 0, DType { kind: Kind.Binary, nullable: true }, rows, lo, cnt, mut pool)?
+    let spans = kid_ints(c, n, 1, "text lengths", lp, rows, lo, cnt, mut pool)?
+    let total: u64 = 0
+    for i in 0..cnt {
+        if spans[i] > span_len(codes.spans[codes.at + i]) * 8 { fail bad("a text longer than its codes") }
+        total += spans[i]
+    }
+    if total > SPAN_MAX { fail unsupported("more than 4 GiB of text in one array") }
+    let from = codes.data.of(c.env)
+    let out = pool.take(total)
+    let o: u64 = 0
+    for i in 0..cnt {
+        let s = codes.spans[codes.at + i]
+        let end = o + spans[i]
+        if syms.decode(from[span_start(s)..span_start(s) + span_len(s)], mut out, o, end) != end {
+            fail bad("compressed text that does not have its declared length")
+        }
+        spans[i] = span(o, spans[i])
+        o = end
+    }
+    let a = Arr { kind: t.kind, len: cnt, data: Data.owned(move out, total), spans: move spans, nulls: codes.nulls }
+    a.valid = grab(mut codes.valid)
+    a.voff = codes.voff
+    pool.give(move codes)
+    a
+}
+
+priv fn dec_onpair(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_text(t)?
+    let m = Msg.read(n.meta)?
+    if n.bufs.n != 1 { fail bad("${n.bufs.n} buffers, want 1") }
+    let dict = n.bytes(c, 0)?
+    let dlen = m.count(3)?
+    let clen = m.count(4)?
+    if dlen > dict.len() { fail bad("$dlen tokens in ${dict.len()} bytes") }
+    let tokens = kid_ints(c, n, 0, "token offsets", m.int_type(5)?, dlen + 1, 0, dlen + 1, mut pool)?
+    spans_of(mut tokens, dlen, dict.len())?
+    let widest: u64 = 0
+    for i in 0..dlen { widest = std.num.max(widest, span_len(tokens[i])) }
+    let spans = kid_ints(c, n, 3, "text lengths", m.int_type(1)?, rows, lo, cnt, mut pool)?
+    let offs = kid_ints(c, n, 2, "code offsets", m.int_type(7)?, rows + 1, lo, cnt + 1, mut pool)?
+    let total = text_spans(mut spans[0..cnt], offs, clen, widest)?
+    let first = offs[0]
+    let count = offs[cnt] - first
+    let cp = m.int_type(6)?
+    let codes = kid(c, n, 1, prim_type(cp), clen, first, count, mut pool)?
+    let cw = cp.width()
+    let cd = codes.data.of(c.env)
+    if codes.nulls || (count > 0 && max_code(cd, count, cw) >= dlen) { fail bad("a code past the $dlen tokens") }
+    let out = pool.take(total + 4 * 32)
+    let o: u64 = 0
+    if widest <= 16 {
+        // Every token is copied as 16 bytes, so the tokens need bytes after them.
+        let src = pool.take(dict.len())
+        src.copy_from_slice(0, dict, 0, dict.len())
+        o = match cw {
+            2 if dlen <= SMALL && count >= SMALL => copy_small(src, tokens[0..dlen], cd[0..count * 2], mut out, total),
+            1 => copy_tokens(src, tokens[0..dlen], mut out, count, total) { i => cd[i].to_u64() },
+            2 => copy_tokens(src, tokens[0..dlen], mut out, count, total) { i => std.bytes.load_u16_le(cd, i * 2).to_u64() },
+            _ => copy_tokens(src, tokens[0..dlen], mut out, count, total) { i => load_word(cd, i * cw, cw * 8) },
+        }
+        pool.give_bytes(move src)
+    } else {
+        for i in 0..count {
+            let s = tokens[load_word(cd, i * cw, cw * 8)]
+            if o + span_len(s) > total { fail bad("compressed text that does not have its declared length") }
+            out.copy_from_slice(o, dict, span_start(s), span_len(s))
+            o += span_len(s)
+        }
+    }
+    if o != total { fail bad("compressed text that does not have its declared length") }
+    pool.give(move codes)
+    pool.give_words(move offs)
+    pool.give_words(move tokens)
+    let a = Arr { kind: t.kind, len: cnt, data: Data.owned(move out, total), spans: move spans }
+    maybe_valid(c, n, 4, rows, lo, cnt, mut a, mut pool)?
+    a
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_tokens(src: [u8], tokens: [u64], mut out: [u8], n: u64, total: u64, code: u64 -> u64 from { code }) -> u64 {
+    let o: u64 = 0
+    for i in 0..n {
+        if o > total { return o }
+        let s = tokens[code(i)]
+        std.simd.u8x16.store(std.simd.u8x16.load(src, span_start(s)), mut out, o)
+        o += span_len(s)
+    }
+    o
+}
+
+/// Dictionaries of at most this many entries are copied to tables of this size, where a masked
+/// code is always inside.
+priv const SMALL: u64 = 4096
+
+/// `copy_tokens` for codes of 2 bytes and a small dictionary, which is what the writers make:
+/// four tokens at a time, with one check of the bounds.
+@overflow(wrap)
+priv fn copy_small(src: [u8], tokens: [u64], codes: [u8], mut out: [u8], total: u64) -> u64 {
+    let texts: Vec<u8> = Vec.zeroed_u8(SMALL * 16)
+    let lens: Vec<u8> = Vec.zeroed_u8(SMALL)
+    for i in 0..tokens.len() {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, span_start(tokens[i])), mut texts, i * 16)
+        lens[i] = span_len(tokens[i]).to_u8()
+    }
+    let t = texts[0..SMALL * 16]
+    let l = lens[0..SMALL]
+    let o: u64 = 0
+    let i: u64 = 0
+    let n = codes.len()
+    while i + 8 <= n && o <= total {
+        let c = std.bytes.load_u64_le(codes, i)
+        o += four_tokens(t, l, c, mut out[o..o + 128])
+        i += 8
+    }
+    while i < n && o <= total {
+        let c = std.bytes.load_u16_le(codes, i).to_u64()
+        std.simd.u8x16.store(std.simd.u8x16.load(t, (c & 4095) * 16), mut out, o)
+        o += l[c & 4095].to_u64()
+        i += 2
+    }
+    o
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn four_tokens(t: [u8], l: [u8], c: u64, mut to: [u8]) -> u64 {
+    let a = c & 4095
+    let b = (c >> 16) & 4095
+    let d = (c >> 32) & 4095
+    let e = (c >> 48) & 4095
+    let p = (l[a] & 31).to_u64()
+    let q = p + (l[b] & 31).to_u64()
+    let r = q + (l[d] & 31).to_u64()
+    std.simd.u8x16.store(std.simd.u8x16.load(t, a * 16), mut to, 0)
+    std.simd.u8x16.store(std.simd.u8x16.load(t, b * 16), mut to, p)
+    std.simd.u8x16.store(std.simd.u8x16.load(t, d * 16), mut to, q)
+    std.simd.u8x16.store(std.simd.u8x16.load(t, e * 16), mut to, r)
+    r + (l[e] & 31).to_u64()
+}

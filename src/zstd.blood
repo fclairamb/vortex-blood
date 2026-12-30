@@ -1,0 +1,118 @@
+namespace vortex
+
+priv const ZSTD_MAX: u64 = 1 << 30
+
+priv const ZSTD_DICT_MAGIC: u32 = 0xec30_a437
+
+/// Frames of zstd, each with a number of values. Text has its length before it, in 4 bytes.
+/// Nulls are not stored.
+priv fn dec_zstd(c: Ctx, n: Node, t: DType, rows: u64, mut pool: Pool) -> Arr fails { Error } {
+    let text = t.kind == Kind.Utf8 || t.kind == Kind.Binary
+    if t.kind != Kind.Prim && !text { fail bad("a zstd array for a ${t.kind} column") }
+    let sizes: Vec<u64> = []
+    let counts: Vec<u64> = []
+    let dict_size: u64 = 0
+    let at: u64 = 0
+    let total: u64 = 0
+    let values: u64 = 0
+    while pb_next(n.meta, mut at)? is .Some(f) {
+        if f.num == 1 && f.wire == Wire.Varint { dict_size = f.u }
+        if f.num == 2 && f.wire == Wire.Bytes {
+            let m = Msg.read(f.b)?
+            let size = m.count(1)?
+            let count = m.count(2)?
+            if size > ZSTD_MAX - total { fail bad("frames of more than 1 GiB") }
+            if !text && size != count * t.ptype.width() { fail bad("$size bytes for $count values") }
+            sizes.push(size)
+            counts.push(count)
+            total += size
+            values += count
+        }
+    }
+    let a = Arr { kind: t.kind, len: rows }
+    maybe_valid(c, n, 0, rows, 0, rows, mut a, mut pool)?
+    if values != count_valid(a, c.env) { fail bad("$values values stored, ${count_valid(a, c.env)} are not null") }
+    let first: u64 = if dict_size > 0 { 1 } else { 0 }
+    if n.bufs.n != sizes.len() + first { fail bad("${n.bufs.n} buffers for ${sizes.len()} frames") }
+    let data = pool.take(total)
+    data.clear()
+    if first == 1 && n.buf(c, 0)?.len != dict_size { fail bad("a dictionary that does not have its declared size") }
+    for i in 0..sizes.len() {
+        let frame = n.bytes(c, first + i)?
+        let from = data.len()
+        try {
+            if first == 1 {
+                let raw = n.bytes(c, 0)?
+                let magic = raw.len() >= 4 && std.bytes.load_u32_le(raw, 0) == ZSTD_DICT_MAGIC
+                let dict = if magic { std.compress.zstd.Dict.parse(raw)? } else { std.compress.zstd.Dict.raw_content(raw) }
+                let part = std.compress.zstd.decompress_with_dict(frame, dict, sizes[i])?
+                data.push_bytes(part)
+            } else {
+                let _ = std.compress.zstd.decompress_with_scratch_into(frame, sizes[i], mut pool.zstd, mut data)?
+            }
+        } catch {
+            Error.Corrupt { msg } => fail bad(move msg),
+            std.compress.zstd.Error.BadMagic => fail bad("zstd frame $i: not a frame"),
+            std.compress.zstd.Error.OutputTooLarge => fail bad("zstd frame $i: more than its ${sizes[i]} bytes"),
+            _ => fail bad("zstd frame $i does not decompress"),
+        }
+        if data.len() - from != sizes[i] { fail bad("zstd frame $i does not have its ${sizes[i]} bytes") }
+    }
+    if !text {
+        let w = t.ptype.width()
+        a.width = w
+        a.data = spread(move data, a, w, c.env, mut pool)
+        return a
+    }
+    let spans = pool.words(rows)
+    let row: u64 = 0
+    let o: u64 = 0
+    for i in 0..sizes.len() {
+        let end = o + sizes[i]
+        for _k in 0..counts[i] {
+            while a.nulls && a.is_null(c.env, row) {
+                spans[row] = 0
+                row += 1
+            }
+            if end - o < 4 { fail bad("zstd frame $i: a text without its length") }
+            let len = std.bytes.load_u32_le(data, o).to_u64()
+            o += 4
+            if len > end - o { fail bad("zstd frame $i: a text past the end") }
+            spans[row] = span(o, len)
+            row += 1
+            o += len
+        }
+        if o != end { fail bad("zstd frame $i: bytes after its values") }
+    }
+    while row < rows {
+        spans[row] = 0
+        row += 1
+    }
+    let used = data.len()
+    a.data = Data.owned(move data, used)
+    a.spans = move spans
+    a
+}
+
+priv fn count_valid(a: Arr, env: Env) -> u64 {
+    if !a.nulls { return a.len }
+    let k: u64 = 0
+    let b = a.valid.of(env)
+    for i in 0..a.len { if bit(b, a.voff + i) { k += 1 } }
+    k
+}
+
+/// Puts the values that are not null, of `w` bytes, on their rows.
+priv fn spread(move values: Vec<u8>, a: Arr, w: u64, env: Env, mut pool: Pool) -> Data {
+    if !a.nulls { return Data.owned(move values, a.len * w) }
+    let out = pool.zeros(a.len * w)
+    let b = a.valid.of(env)
+    let k: u64 = 0
+    for i in 0..a.len {
+        if !bit(b, a.voff + i) { continue }
+        store_word(mut out, i * w, w * 8, load_word(values, k * w, w * 8))
+        k += 1
+    }
+    pool.give_bytes(move values)
+    Data.owned(move out, a.len * w)
+}

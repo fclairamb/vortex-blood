@@ -1,0 +1,265 @@
+/// Decodes a few rows of an array without decoding the others. A filter often keeps one row in
+/// a hundred.
+namespace vortex
+
+/// The rows `sel` of a node, which increase. `.None` when the encoding cannot do it.
+priv fn decode_rows(c: Ctx, n: Node, t: DType, rows: u64, sel: [u64], mut pool: Pool) -> Option<Arr> fails { Error } {
+    if rows > c.max_rows { fail bad("an array of $rows rows, too many for this file") }
+    if sel[sel.len() - 1] >= rows { fail bad("row ${sel[sel.len() - 1]} of an array of $rows") }
+    if pool.budget == 0 { fail bad("an array that repeats itself") }
+    pool.budget -= 1
+    let k = sel.len()
+    match n.enc {
+        // These do not copy anything to decode all their rows.
+        .Primitive | .Bool | .Decimal | .VarBin | .VarBinView => {
+            // Offsets and views are decoded: only from the first row to the last.
+            let lo = sel[0]
+            let all = decode(c, n, t, rows, lo, sel[k - 1] + 1 - lo, mut pool)?
+            let idx = pool.words(k)
+            for i in 0..k { idx[i] = sel[i] - lo }
+            let a = take(all, c.env, idx[0..k], mut pool)?
+            pool.give_words(move idx)
+            pool.give(move all)
+            .Some(move a)
+        },
+        .Constant => .Some(dec_constant(c, n, t, k, mut pool)?),
+        .Ext => {
+            want_kind(t, Kind.Extension)?
+            n.shape(0, 1)?
+            kid_rows(c, n, 0, t.kids[0], rows, sel, mut pool)?
+        },
+        .Sequence => {
+            let w = int_bits(t)? / 8
+            let (base, step) = sequence_of(n, t)?
+            let out = pool.take(k * w)
+            for i in 0..k { store_word(mut out, i * w, w * 8, line(base, step, sel[i])) }
+            .Some(prim_arr(w, k, Data.owned(move out, k * w)))
+        },
+        .BitPacked => .Some(rows_bitpacked(c, n, t, rows, sel, mut pool)?),
+        .FoR => {
+            let bits = int_bits(t)?
+            n.shape(0, 1)?
+            let r = Scalar.read(n.meta, 0)?.bits(t.ptype)?
+            let .Some(a) = kid_rows(c, n, 0, t, rows, sel, mut pool)? else { return .None }
+            let b = owned(move a, c.env, mut pool)
+            add_to(mut b, bits, repeat(r, bits))
+            .Some(move b)
+        },
+        .Dict => {
+            let m = Msg.read(n.meta)?
+            n.shape(0, 2)?
+            let .Some(codes) = kid_rows(c, n, 0, prim_type(m.int_type(2)?), rows, sel, mut pool)? else { return .None }
+            let vlen = m.count(1)?
+            let values = kid(c, n, 1, t, vlen, 0, vlen, mut pool)?
+            .Some(gather_owned(move values, move codes, c.env, mut pool)?)
+        },
+        .Alp => rows_alp(c, n, t, rows, sel, mut pool)?,
+        .Fsst if n.bufs.n == 3 => rows_fsst(c, n, t, rows, sel, mut pool)?,
+        .OnPair => rows_onpair(c, n, t, rows, sel, mut pool)?,
+        _ => .None,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn line(base: u64, step: u64, i: u64) -> u64 { base + step * i }
+
+priv fn kid_rows(c: Ctx, n: Node, i: u64, t: DType, rows: u64, sel: [u64], mut pool: Pool) -> Option<Arr> fails { Error } {
+    let ks = n.kids
+    let w = ks.table(i)?
+    let k = Node.open(c, w, n.depth + 1)?
+    decode_rows(c, k, t, rows, sel, mut pool)?
+}
+
+/// `kid_ints` for some rows.
+priv fn kid_ints_rows(
+    c: Ctx, n: Node, i: u64, what: str, p: PType, rows: u64, sel: [u64], mut pool: Pool,
+) -> Option<Vec<u64>> fails { Error } {
+    let .Some(a) = kid_rows(c, n, i, prim_type(p), rows, sel, mut pool)? else { return .None }
+    if a.nulls { fail bad("$what: nulls") }
+    let out = pool.words(sel.len())
+    if !widen(a.data.of(c.env), p, sel.len(), mut out) { fail bad("$what: a negative number, or one that is too large") }
+    pool.give(move a)
+    .Some(move out)
+}
+
+/// `maybe_valid` for some rows.
+priv fn valid_rows(c: Ctx, n: Node, first: u64, rows: u64, sel: [u64], mut a: Arr, mut pool: Pool) fails { Error } {
+    if n.kids.n == first { return }
+    if n.kids.n != first + 1 { fail bad("${n.kids.n} children, want $first or ${first + 1}") }
+    let v = kid(c, n, first, DType { kind: Kind.Bool }, rows, 0, rows, mut pool)?
+    let Arr { data, off, .. } = take(v, c.env, sel, mut pool)?
+    pool.give(move v)
+    a.nulls = true
+    a.valid = move data
+    a.voff = off
+}
+
+/// Writes the patches of the rows `sel` over the values of `a`, one per row.
+priv fn patch_rows(p: Patches, env: Env, sel: [u64], w: u64, mut a: Arr) fails { Error } {
+    let from = p.values.data.of(env)
+    let base = a.data.at
+    for k in 0..p.n {
+        if p.values.nulls && p.values.is_null(env, k) { fail bad("patch $k is null") }
+        let r = p.rows[k]
+        // The first row that is not before `r`.
+        let lo: u64 = 0
+        let hi = sel.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sel[mid] < r { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < sel.len() && sel[lo] == r { store_word(mut a.data.own, base + lo * w, w * 8, load_word(from, k * w, w * 8)) }
+    }
+}
+
+priv fn rows_bitpacked(c: Ctx, n: Node, t: DType, rows: u64, sel: [u64], mut pool: Pool) -> Arr fails { Error } {
+    let bits = int_bits(t)?
+    let size = bits / 8
+    let m = Msg.read(n.meta)?
+    let w = m.num[1]
+    let off = m.num[2]
+    if w > bits { fail bad("$w bits per value of $bits bits") }
+    if off >= BLOCK { fail bad("a block offset of $off") }
+    if n.bufs.n != 1 { fail bad("${n.bufs.n} buffers, want 1") }
+    let src = n.bytes(c, 0)?
+    let want = (rows + off + BLOCK - 1) / BLOCK * ROW * w
+    if src.len() != want { fail bad("${src.len()} bytes for $rows values of $w bits, want $want") }
+    let k = sel.len()
+    let out = pool.take(k * size)
+    for i in 0..k { store_word(mut out, i * size, bits, unpack_one(src, sel[i] + off, w, bits)) }
+    let a = prim_arr(size, k, Data.owned(move out, k * size))
+    let kids: u64 = 0
+    if m.has_blob(3) {
+        let p = Patches.open(c, n, 0, PatchMeta.read(m.blob(3))?, t, rows, mut pool)?
+        patch_rows(p, c.env, sel, size, mut a)?
+        kids = p.kids
+        p.done(mut pool)
+    }
+    valid_rows(c, n, kids, rows, sel, mut a, mut pool)?
+    a
+}
+
+priv fn rows_alp(c: Ctx, n: Node, t: DType, rows: u64, sel: [u64], mut pool: Pool) -> Option<Arr> fails { Error } {
+    let double = t.ptype == PType.F64
+    let m = Msg.read(n.meta)?
+    let first = if m.has_blob(3) { 3u64 } else { 1u64 }
+    // The other checks are in `dec_alp`, which is used when this one gives up.
+    if t.kind != Kind.Prim || (!double && t.ptype != PType.F32) || m.num[1] > (if double { 18 } else { 10 })
+        || m.num[2] > (if double { 18 } else { 10 }) || n.kids.n < first { return .None }
+    let .Some(x) = kid_rows(c, n, 0, prim_type(if double { PType.I64 } else { PType.I32 }), rows, sel, mut pool)? else { return .None }
+    let a = owned(move x, c.env, mut pool)
+    let from = a.data.at
+    let to = from + a.data.len
+    if double { alp64(mut a.data.own[from..to], m.num[1], m.num[2]) } else { alp32(mut a.data.own[from..to], m.num[1], m.num[2]) }
+    if m.has_blob(3) {
+        let p = Patches.open(c, n, 1, PatchMeta.read(m.blob(3))?, t, rows, mut pool)?
+        patch_rows(p, c.env, sel, t.ptype.width(), mut a)?
+        p.done(mut pool)
+    }
+    .Some(move a)
+}
+
+/// Where the codes of each row start and end, and the span of its text.
+priv struct TextRows { from: Vec<u64>, to: Vec<u64>, spans: Vec<u64>, total: u64 }
+
+/// Reads the lengths in child `lens` and the offsets in child `offs`. A code gives at most
+/// `per` bytes.
+priv fn text_rows(
+    c: Ctx, n: Node, lens: u64, lp: PType, offs: u64, op: PType, rows: u64, sel: [u64], codes: u64, per: u64, mut pool: Pool,
+) -> Option<TextRows> fails { Error } {
+    let k = sel.len()
+    let .Some(spans) = kid_ints_rows(c, n, lens, "text lengths", lp, rows, sel, mut pool)? else { return .None }
+    let .Some(from) = kid_ints_rows(c, n, offs, "code offsets", op, rows + 1, sel, mut pool)? else { return .None }
+    let next = pool.words(k)
+    for i in 0..k { next[i] = sel[i] + 1 }
+    let .Some(to) = kid_ints_rows(c, n, offs, "code offsets", op, rows + 1, next[0..k], mut pool)? else { return .None }
+    pool.give_words(move next)
+    let o: u64 = 0
+    for i in 0..k {
+        if from[i] > to[i] || to[i] > codes || (i > 0 && from[i] < to[i - 1]) { fail bad("code offsets that decrease, or go past the $codes codes") }
+        let l = spans[i]
+        if l > (to[i] - from[i]) * per || o + l > SPAN_MAX { fail bad("a text of $l bytes, its codes hold less") }
+        spans[i] = span(o, l)
+        o += l
+    }
+    .Some(TextRows { from: move from, to: move to, spans: move spans, total: o })
+}
+
+priv fn rows_fsst(c: Ctx, n: Node, t: DType, rows: u64, sel: [u64], mut pool: Pool) -> Option<Arr> fails { Error } {
+    want_text(t)?
+    let m = Msg.read(n.meta)?
+    let codes = n.bytes(c, 2)?
+    let .Some(x) = text_rows(c, n, 0, m.int_type(1)?, 1, m.int_type(2)?, rows, sel, codes.len(), 8, mut pool)? else { return .None }
+    let syms = Symbols.read(n.bytes(c, 0)?, n.bytes(c, 1)?)?
+    let out = pool.take(x.total)
+    for i in 0..sel.len() {
+        let s = x.spans[i]
+        let end = span_start(s) + span_len(s)
+        if syms.decode(codes[x.from[i]..x.to[i]], mut out, span_start(s), end) != end {
+            fail bad("compressed text that does not have its declared length")
+        }
+    }
+    text_done(c, n, 2, t, rows, sel, move x, move out, mut pool)?
+}
+
+/// The array of the text in `out`.
+priv fn text_done(
+    c: Ctx, n: Node, first: u64, t: DType, rows: u64, sel: [u64], move x: TextRows, move out: Vec<u8>, mut pool: Pool,
+) -> Option<Arr> fails { Error } {
+    let TextRows { from, to, spans, total } = move x
+    pool.give_words(move from)
+    pool.give_words(move to)
+    let a = Arr { kind: t.kind, len: sel.len(), data: Data.owned(move out, total), spans: move spans }
+    valid_rows(c, n, first, rows, sel, mut a, mut pool)?
+    .Some(move a)
+}
+
+priv fn rows_onpair(c: Ctx, n: Node, t: DType, rows: u64, sel: [u64], mut pool: Pool) -> Option<Arr> fails { Error } {
+    want_text(t)?
+    let m = Msg.read(n.meta)?
+    if n.bufs.n != 1 { fail bad("${n.bufs.n} buffers, want 1") }
+    let dict = n.bytes(c, 0)?
+    let dlen = m.count(3)?
+    let clen = m.count(4)?
+    if dlen > dict.len() { fail bad("$dlen tokens in ${dict.len()} bytes") }
+    let tokens = kid_ints(c, n, 0, "token offsets", m.int_type(5)?, dlen + 1, 0, dlen + 1, mut pool)?
+    spans_of(mut tokens, dlen, dict.len())?
+    let widest: u64 = 0
+    for i in 0..dlen { widest = std.num.max(widest, span_len(tokens[i])) }
+    let .Some(x) = text_rows(c, n, 3, m.int_type(1)?, 2, m.int_type(7)?, rows, sel, clen, widest, mut pool)? else { return .None }
+    // The codes of all the rows, one row after the other.
+    let count: u64 = 0
+    for i in 0..sel.len() { count += x.to[i] - x.from[i] }
+    let codes: Vec<u64> = []
+    if count > 0 {
+        let at = pool.words(count)
+        let j: u64 = 0
+        for i in 0..sel.len() {
+            for q in x.from[i]..x.to[i] {
+                at[j] = q
+                j += 1
+            }
+        }
+        let .Some(v) = kid_ints_rows(c, n, 1, "codes", m.int_type(6)?, clen, at[0..count], mut pool)? else { return .None }
+        pool.give_words(move at)
+        codes = move v
+    }
+    let out = pool.take(x.total)
+    let o: u64 = 0
+    let j: u64 = 0
+    for i in 0..sel.len() {
+        for _q in x.from[i]..x.to[i] {
+            if codes[j] >= dlen { fail bad("code ${codes[j]}, there are $dlen tokens") }
+            let s = tokens[codes[j]]
+            j += 1
+            if o + span_len(s) > x.total { fail bad("compressed text that does not have its declared length") }
+            out.copy_from_slice(o, dict, span_start(s), span_len(s))
+            o += span_len(s)
+        }
+        if o != span_start(x.spans[i]) + span_len(x.spans[i]) { fail bad("compressed text that does not have its declared length") }
+    }
+    pool.give_words(move codes)
+    pool.give_words(move tokens)
+    text_done(c, n, 4, t, rows, sel, move x, move out, mut pool)?
+}

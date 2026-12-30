@@ -1,0 +1,70 @@
+/// Damaged files. A read may fail or give wrong values, but it must not trap: a trap would end
+/// the program of the caller.
+namespace vortex
+
+/// Reads some rows of each batch, to follow the spans and the offsets of the arrays.
+struct Touch { types: Vec<DType>, sum: u64 = 0 }
+
+impl Sink for Touch {
+    fn batch(mut s: Touch, b: Batch) {
+        let out: Vec<u8> = []
+        for k in 0..b.cols.len() {
+            for i in 0..std.num.min(b.rows, 20) { canon_row(b.cols[k], b.env, s.types[k], i, mut out) }
+            for i in b.rows - std.num.min(b.rows, 20)..b.rows { canon_row(b.cols[k], b.env, s.types[k], i, mut out) }
+        }
+        s.sum += out.len()
+    }
+}
+
+priv fn read_damaged(b: [u8], q: Query, column: u64) needs { std.tasks.Tasks } fails { Error } {
+    let f = File.open(b)?
+    if f.rows > 1 << 26 { return }
+    let s = Touch { types: [] }
+    for t in f.schema.kids { s.types.push(t.clone()) }
+    let w = Query { threads: q.threads, start: q.start }
+    let _ = try f.scan(w, mut s)
+    if f.schema.kids.len() == 0 { return }
+    let i = column % f.schema.kids.len()
+    let t = f.schema.kids[i].storage()
+    let value: Value = if t.kind == Kind.Utf8 { .Text { v: "m" } } else { .Int { v: 40 } }
+    w.filters.push(Filter { column: f.schema.names[i].clone(), op: if column % 2 == 0 { Op.Lt } else { Op.Eq }, value: move value })
+    f.scan(w, mut s)?
+}
+
+/// How many damaged copies of each fixture are read.
+priv const COPIES: u64 = 60
+
+@overflow(wrap)
+priv fn next_random(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+test "damaged files give an error and never a trap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let paths: Vec<str> = []
+        fixtures("testdata/fixtures", mut paths)?
+        let seed: u64 = 0x9e37_79b9_7f4a_7c15
+        let failed: u64 = 0
+        for p in paths {
+            let good = std.sys.Fs.read(p)?
+            let n = good.len()
+            for k in 0..COPIES {
+                let b = good.clone()
+                match k % 6 {
+                    0 => b.truncate(next_random(mut seed) % n),
+                    1 | 2 => { b[next_random(mut seed) % n] = (next_random(mut seed) & 255).to_u8() },
+                    // The metadata is at the end of the file.
+                    3 | 4 => { b[n - 1 - next_random(mut seed) % std.num.min(n, 2000)] = (next_random(mut seed) & 255).to_u8() },
+                    _ => { for _j in 0..4 { b[n - 9 - next_random(mut seed) % (n - 16)] = [0u8, 1, 127, 128, 255][next_random(mut seed) % 5] } },
+                }
+                let q = Query { threads: if k % 10 == 9 { 2 } else { 1 }, start: k % 3 }
+                let r = try read_damaged(b, q, next_random(mut seed) >> 20)
+                if r is .Err(_) { failed += 1 }
+            }
+        }
+        assert failed > paths.len() * COPIES / 5
+    }
+}

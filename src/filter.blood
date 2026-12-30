@@ -1,0 +1,333 @@
+namespace vortex
+
+@derive(Copy, Eq, Show)
+pub enum Op { Eq, Ne, Lt, Le, Gt, Ge }
+
+pub enum Value { Int { v: i64 }, Uint { v: u64 }, Float { v: f64 }, Text { v: str }, Bool { v: bool } }
+
+/// Keeps the rows where `column op value` is true. A null is never true.
+pub struct Filter { column: str, op: Op, value: Value }
+
+/// What the values of a column must be. A range has both of its ends.
+pub enum Want {
+    Never,
+    Always,
+    Ints { signed: bool, lo: u64, hi: u64 },
+    Floats { lo: f64, hi: f64 },
+    Text { op: Op, v: str },
+    Flag { v: bool },
+}
+
+/// A filter for column `col` of the file. With `not`, the values must not be the ones wanted.
+pub struct Pred { col: u64, want: Want, not: bool }
+
+pub fn Pred.of(f: File, w: Filter) -> Pred fails { Error } {
+    let .Some(col) = f.schema.field(w.column) else { fail Error.Usage { msg: "no column ${w.column}" } }
+    let t = f.schema.kids[col].storage()
+    let not = w.op == Op.Ne
+    let want: Want = match w.value {
+        .Bool { v } => if t.kind == Kind.Bool && (w.op == Op.Eq || not) { .Flag { v } } else { .Never },
+        .Text { v } => if t.kind == Kind.Utf8 || t.kind == Kind.Binary { .Text { op: if not { Op.Eq } else { w.op }, v: v.clone() } } else { .Never },
+        .Float { v } => if t.kind == Kind.Prim && t.ptype.float() { floats(w.op, v) } else { .Never },
+        .Int { v } => {
+            if t.kind != Kind.Prim { .Never } else if t.ptype.float() { floats(w.op, v.to_f64()) } else { ints(w.op, v < 0, abs(v), t.ptype) }
+        },
+        .Uint { v } => {
+            if t.kind != Kind.Prim { .Never } else if t.ptype.float() { floats(w.op, v.to_f64()) } else { ints(w.op, false, v, t.ptype) }
+        },
+    }
+    if want is .Never && !(t.kind == Kind.Prim && !t.ptype.float()) { fail Error.Usage { msg: "column ${w.column} cannot be compared with this value" } }
+    Pred { col, want: move want, not }
+}
+
+@overflow(wrap)
+priv fn abs(v: i64) -> u64 { if v < 0 { 0 - v.to_u64() } else { v.to_u64() } }
+
+/// The values of an integer column that `op` accepts, for the number `-mag` or `mag`.
+@overflow(wrap)
+priv fn ints(op: Op, neg: bool, mag: u64, p: PType) -> Want {
+    let bits = p.width() * 8
+    let signed = p.signed()
+    let top = if signed { low_mask(bits - 1) } else { low_mask(bits) }
+    let bottom = if signed { 0 - (1u64 << (bits - 1)) } else { 0 }
+    // The number is past one end of the type: it is less, or more, than every value.
+    if neg && mag > 0 && (!signed || mag > top + 1) { return if op == Op.Gt || op == Op.Ge { .Always } else { .Never } }
+    if !neg && mag > top { return if op == Op.Lt || op == Op.Le { .Always } else { .Never } }
+    let v = if neg { 0 - mag } else { mag }
+    match op {
+        .Eq | .Ne => .Ints { signed, lo: v, hi: v },
+        .Le => .Ints { signed, lo: bottom, hi: v },
+        .Ge => .Ints { signed, lo: v, hi: top },
+        .Lt => if v == bottom { .Never } else { .Ints { signed, lo: bottom, hi: v - 1 } },
+        .Gt => if v == top { .Never } else { .Ints { signed, lo: v + 1, hi: top } },
+    }
+}
+
+priv fn floats(op: Op, v: f64) -> Want {
+    let inf = std.f64.from_bits(0x7ff0_0000_0000_0000)
+    if v != v { return .Never }
+    match op {
+        .Eq | .Ne => .Floats { lo: v, hi: v },
+        .Le => .Floats { lo: 0.0 - inf, hi: v },
+        .Ge => .Floats { lo: v, hi: inf },
+        .Lt => if v == 0.0 - inf { .Never } else { .Floats { lo: 0.0 - inf, hi: 0.0 - above(0.0 - v) } },
+        .Gt => if v == inf { .Never } else { .Floats { lo: above(v), hi: inf } },
+    }
+}
+
+/// The smallest number greater than `v`, which is not the infinity.
+@overflow(wrap)
+priv fn above(v: f64) -> f64 {
+    if v == 0.0 { return std.f64.from_bits(1) }
+    let b = v.to_bits()
+    std.f64.from_bits(if v > 0.0 { b + 1 } else { b - 1 })
+}
+
+/// -1, 0 or 1.
+priv fn order(a: [u8], b: [u8]) -> i64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } } }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+priv fn accepts(op: Op, c: i64) -> bool {
+    match op { .Eq => c == 0, .Ne => c != 0, .Lt => c < 0, .Le => c <= 0, .Gt => c > 0, .Ge => c >= 0 }
+}
+
+pub fn Arr.text(a: Arr, env: Env, i: u64) -> [u8] from { a, env } {
+    let s = a.spans[a.at + i]
+    a.data.of(env)[span_start(s)..span_start(s) + span_len(s)]
+}
+
+/// Clears `mask[i]` for the rows that the filter does not accept.
+@overflow(wrap)
+pub fn Pred.apply(p: Pred, a: Arr, env: Env, mut mask: [u8]) {
+    let n = a.len
+    let flip: u8 = if p.not { 1 } else { 0 }
+    match p.want {
+        .Never => { if !p.not { std.slice.fill(mut mask[0..n], 0) } },
+        .Always => { if p.not { std.slice.fill(mut mask[0..n], 0) } },
+        // x is in lo..=hi when x - lo, as an unsigned number, is not past hi - lo.
+        .Ints { lo, hi, .. } => {
+            let d = a.data.of(env)
+            match a.width {
+                1 => {
+                    let l = lo.to_u8()
+                    let s = hi.to_u8() - l
+                    for i in 0..n { mask[i] = mask[i] & ((if d[i] - l <= s { 1u8 } else { 0u8 }) ^ flip) }
+                },
+                2 => {
+                    let l = lo.to_u16()
+                    let s = hi.to_u16() - l
+                    for i in 0..n { mask[i] = mask[i] & ((if std.bytes.load_u16_le(d, i * 2) - l <= s { 1u8 } else { 0u8 }) ^ flip) }
+                },
+                4 => {
+                    let l = lo.to_u32()
+                    let s = hi.to_u32() - l
+                    for i in 0..n { mask[i] = mask[i] & ((if std.bytes.load_u32_le(d, i * 4) - l <= s { 1u8 } else { 0u8 }) ^ flip) }
+                },
+                _ => {
+                    let s = hi - lo
+                    for i in 0..n { mask[i] = mask[i] & ((if std.bytes.load_u64_le(d, i * 8) - lo <= s { 1u8 } else { 0u8 }) ^ flip) }
+                },
+            }
+        },
+        .Floats { lo, hi } => {
+            let d = a.data.of(env)
+            for i in 0..n {
+                let x = float_at(d, i, a.width)
+                mask[i] = mask[i] & ((if x >= lo && x <= hi { 1u8 } else { 0u8 }) ^ flip)
+            }
+        },
+        .Text { op, v } => {
+            let want = std.bytes.of_str(v)
+            for i in 0..n { if mask[i] != 0 && accepts(op, order(a.text(env, i), want)) == p.not { mask[i] = 0 } }
+        },
+        .Flag { v } => {
+            let d = a.data.of(env)
+            for i in 0..n { if (bit(d, a.off + i) == v) == p.not { mask[i] = 0 } }
+        },
+    }
+    if a.nulls {
+        let b = a.valid.of(env)
+        for i in 0..n { if !bit(b, a.voff + i) { mask[i] = 0 } }
+    }
+}
+
+@inline
+priv fn float_at(d: [u8], i: u64, w: u64) -> f64 {
+    match w {
+        2 => std.f16.from_bits(std.bytes.load_u16_le(d, i * 2)).to_f32().to_f64(),
+        4 => std.f32.from_bits(std.bytes.load_u32_le(d, i * 4)).to_f64(),
+        _ => std.f64.from_bits(std.bytes.load_u64_le(d, i * 8)),
+    }
+}
+
+/// The rows of `mask` that are 1.
+@overflow(wrap)
+priv fn selected(mask: [u8], n: u64, mut pool: Pool) -> Rows {
+    let idx = pool.words(n + 1)
+    let k: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if i + 8 <= n && std.bytes.load_u64_le(mask, i) == 0 {
+            i += 8
+            continue
+        }
+        let end = std.num.min(i + 8, n)
+        while i < end {
+            idx[k] = i
+            k += mask[i].to_u64()
+            i += 1
+        }
+    }
+    Rows { idx: move idx, n: k }
+}
+
+pub struct Rows { idx: Vec<u64>, n: u64 }
+
+/// Whether some value from `lo` to `hi`, the least and the greatest of a zone, can be accepted.
+pub fn Pred.possible(p: Pred, mins: Arr, maxs: Arr, env: Env, k: u64) -> bool {
+    if p.not || mins.is_null(env, k) || maxs.is_null(env, k) { return true }
+    match p.want {
+        .Never => false,
+        .Ints { signed, lo, hi } => {
+            let low = number_at(mins, env, k, signed)
+            let high = number_at(maxs, env, k, signed)
+            if signed { high.to_i64() >= lo.to_i64() && low.to_i64() <= hi.to_i64() } else { high >= lo && low <= hi }
+        },
+        .Floats { lo, hi } => {
+            let low = float_at(mins.data.of(env), k, mins.width)
+            let high = float_at(maxs.data.of(env), k, maxs.width)
+            !(high < lo) && !(low > hi)
+        },
+        .Text { op, v } => {
+            let want = std.bytes.of_str(v)
+            let low = order(mins.text(env, k), want)
+            let high = order(maxs.text(env, k), want)
+            match op { .Eq | .Ne => low <= 0 && high >= 0, .Lt => low < 0, .Le => low <= 0, .Gt => high > 0, .Ge => high >= 0 }
+        },
+        _ => true,
+    }
+}
+
+@overflow(wrap)
+priv fn number_at(a: Arr, env: Env, k: u64, signed: bool) -> u64 {
+    let bits = a.width * 8
+    let v = load_word(a.data.of(env), k * a.width, bits)
+    let cut = (64 - bits).to_i64()
+    if signed { ((v.to_i64() << cut) >> cut).to_u64() } else { v }
+}
+
+/// Rows `start..end` that no filter can accept.
+@derive(Copy)
+pub struct Gap { start: u64, end: u64 }
+
+/// Finds the zones of a column where the statistics say that no row matches. Statistics only
+/// save time: when they cannot be read, every row is.
+priv fn gaps(f: File, l: Layout, t: DType, p: Pred, start: u64, lo: u64, hi: u64, mut pool: Pool, mut out: Vec<Gap>) {
+    if start >= hi || start + l.rows <= lo { return }
+    let _ = try find_gaps(f, l, t, p, start, lo, hi, mut pool, mut out)
+}
+
+priv fn find_gaps(
+    f: File, l: Layout, t: DType, p: Pred, start: u64, lo: u64, hi: u64, mut pool: Pool, mut out: Vec<Gap>,
+) fails { Error } {
+    if l.enc == LayoutEnc.Chunked {
+        let at = start
+        for i in 0..l.kids.n {
+            let k = f.kid(l, i)?
+            gaps(f, k, t, p, at, lo, hi, mut pool, mut out)
+            at += k.rows
+        }
+    }
+    if (l.enc != LayoutEnc.Zoned && l.enc != LayoutEnc.Stats) || l.kids.n != 2 { return }
+    let z = zone_stats(l, t)?
+    let k = f.kid(l, 1)?
+    if z.len == 0 || z.min >= z.t.kids.len() || z.max >= z.t.kids.len() || k.rows != (l.rows + z.len - 1) / z.len { return }
+    let a = f.read([], k, z.t, 0, k.rows, mut pool)?
+    let env = Env { file: f.bytes, dicts: [] }
+    for i in 0..k.rows {
+        let from = start + i * z.len
+        if from >= hi || from + z.len <= lo { continue }
+        // The greatest value can be in a struct that says when it is not known.
+        let possible = if z.bounded {
+            a.kids[z.max].is_null(env, i) || p.possible(a.kids[z.min], a.kids[z.max].kids[0], env, i)
+        } else {
+            p.possible(a.kids[z.min], a.kids[z.max], env, i)
+        }
+        if !possible { out.push(Gap { start: from, end: std.num.min(from + z.len, start + l.rows) }) }
+    }
+    pool.give(move a)
+}
+
+/// The statistics of the zones of a layout: a struct, and which fields are the bounds.
+pub struct ZoneStats { len: u64, t: DType, min: u64 = 0xffff, max: u64 = 0xffff, bounded: bool = false }
+
+pub fn ZoneStats.add(mut z: ZoneStats, move t: DType) {
+    t.nullable = true
+    if t.kind == Kind.Extension { t.kids[0].nullable = true }
+    z.t.names.push("")
+    z.t.kids.push(move t)
+}
+
+priv fn zone_stats(l: Layout, t: DType) -> ZoneStats fails { Error } {
+    let float = t.kind == Kind.Prim && t.ptype.float()
+    let z = ZoneStats { len: 0, t: DType { kind: Kind.Struct } }
+    if l.enc == LayoutEnc.Stats {
+        if l.meta.len() < 4 { fail bad("zones without metadata") }
+        z.len = std.bytes.load_u32_le(l.meta, 0).to_u64()
+        for b in 0..8 * (l.meta.len() - 4) {
+            if !bit(l.meta[4..l.meta.len()], b) { continue }
+            match b {
+                0 | 1 | 2 => z.add(DType { kind: Kind.Bool }),
+                3 | 4 => {
+                    if b == 3 { z.max = z.t.kids.len() } else { z.min = z.t.kids.len() }
+                    z.add(t.clone())
+                    z.t.names.push("")
+                    z.t.kids.push(DType { kind: Kind.Bool })
+                },
+                5 => {
+                    if t.kind == Kind.Prim { z.add(prim_type(if float { PType.F64 } else if t.ptype.signed() { PType.I64 } else { PType.U64 })) }
+                },
+                6 | 7 => z.add(prim_type(PType.U64)),
+                8 => { if float { z.add(prim_type(PType.U64)) } },
+                _ => fail unsupported("zone statistic $b"),
+            }
+        }
+        return z
+    }
+    if l.meta.len() < 2 || l.meta[0] != 1 { fail unsupported("this version of zones") }
+    let m = l.meta[1..l.meta.len()]
+    let at: u64 = 0
+    while pb_next(m, mut at)? is .Some(w) {
+        if w.num == 1 && w.wire == Wire.Varint { z.len = std.num.min(w.u, MAX_COUNT) }
+        if w.num != 2 || w.wire != Wire.Bytes { continue }
+        let n = z.t.kids.len()
+        match utf8(Msg.read(w.b)?.blob(1))? {
+            "vortex.min" | "vortex.bounded_min" => {
+                z.min = n
+                z.add(t.clone())
+            },
+            "vortex.max" => {
+                z.max = n
+                z.bounded = false
+                z.add(t.clone())
+            },
+            "vortex.bounded_max" => {
+                let bound = t.clone()
+                bound.nullable = true
+                if bound.kind == Kind.Extension { bound.kids[0].nullable = true }
+                if z.max >= n {
+                    z.max = n
+                    z.bounded = true
+                }
+                z.add(DType { kind: Kind.Struct, names: ["bound", "unknown"], kids: [move bound, DType { kind: Kind.Bool }] })
+            },
+            "vortex.null_count" => z.add(prim_type(PType.U64)),
+            "vortex.nan_count" => { if float { z.add(prim_type(PType.U64)) } },
+            id => fail unsupported("zone statistic $id"),
+        }
+    }
+    z
+}

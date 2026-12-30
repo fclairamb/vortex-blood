@@ -1,0 +1,203 @@
+//! Runs the cases of bench/cases.json with the Rust reference and prints one JSON line per
+//! case and thread count: {"case", "threads", "ns_per_op", "rows_per_s", "mb_per_s"}.
+//! It is tools/bench-rust of vortex-go for the cases that read, with one difference: a scan
+//! does not include the time to open the file.
+//!
+//! Every case is run `runs` times after one warm-up run.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use futures::StreamExt;
+use serde_json::Value;
+use vortex::VortexSessionDefault;
+use vortex::expr::{col, lit, lt, root, select};
+use vortex::array::{ArrayRef, IntoArray, RecursiveCanonical, VortexSessionExecute};
+use vortex::error::VortexResult;
+use vortex::file::{OpenOptionsSessionExt, VortexFile};
+use vortex::session::VortexSession;
+
+struct Args {
+    cases: PathBuf,
+    root: PathBuf,
+    runs: usize,
+    threads: Vec<usize>,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        cases: PathBuf::from("bench/cases.json"),
+        root: PathBuf::from("."),
+        runs: 5,
+        threads: vec![1],
+    };
+    let mut it = env::args().skip(1);
+    while let Some(k) = it.next() {
+        let v = it.next().unwrap_or_else(|| panic!("{k} needs a value"));
+        match k.as_str() {
+            "--cases" => a.cases = PathBuf::from(v),
+            "--root" => a.root = PathBuf::from(v),
+            "--runs" => a.runs = v.parse().expect("--runs"),
+            "--threads" => a.threads = v.split(',').map(|t| t.parse().expect("--threads")).collect(),
+            _ => panic!("unknown flag {k}"),
+        }
+    }
+    a
+}
+
+/// The data file of a data entry: {version} is .vortex-version, {rows} the row count of the
+/// generated file (VORTEX_BENCH_ROWS, 10 million by default).
+fn data_path(root: &Path, file: &str) -> PathBuf {
+    let version = fs::read_to_string(root.join(".vortex-version")).expect(".vortex-version");
+    let rows = env::var("VORTEX_BENCH_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(10_000_000);
+    root.join(
+        file.replace("{version}", version.trim())
+            .replace("{rows}", &rows.to_string()),
+    )
+}
+
+fn literal(kind: &str, v: i64) -> vortex::expr::Expression {
+    match kind {
+        "i32" => lit(v as i32),
+        "i64" => lit(v),
+        _ => panic!("literal type {kind}"),
+    }
+}
+
+/// What one run of a case did: the rows it read, and the decoded bytes.
+struct Done {
+    rows: u64,
+    bytes: u64,
+}
+
+fn canonical_bytes(array: ArrayRef, session: &VortexSession) -> VortexResult<u64> {
+    let mut ctx = session.create_execution_ctx();
+    let c = array.execute::<RecursiveCanonical>(&mut ctx)?;
+    Ok(c.0.into_array().nbytes())
+}
+
+async fn scan(
+    session: &VortexSession,
+    file: &VortexFile,
+    threads: usize,
+    projection: Option<Vec<String>>,
+    filter: Option<(&str, &str, i64)>,
+    range: Option<(f64, f64)>,
+) -> VortexResult<Done> {
+    let mut b = file.scan()?.with_concurrency(threads);
+    if let Some(cols) = projection {
+        let names: Vec<&str> = cols.iter().map(String::as_str).collect();
+        let e = select(names, root()).bind(file.dtype())?.optimize_recursive()?;
+        b = b.with_projection(e);
+    }
+    if let Some((column, kind, v)) = filter {
+        let e = lt(col(column), literal(kind, v))
+            .bind(file.dtype())?
+            .optimize_recursive()?;
+        b = b.with_filter(e);
+    }
+    if let Some((from, to)) = range {
+        let n = file.row_count() as f64;
+        b = b.with_row_range((n * from) as u64..(n * to) as u64);
+    }
+    // The chunks are decoded in the tasks the scan spawns on the workers of the runtime. In the
+    // loop below they would be decoded one after the other, by one thread whatever the count.
+    let decoder = session.clone();
+    let mut stream = b
+        .map(move |chunk| Ok((chunk.len() as u64, canonical_bytes(chunk, &decoder)?)))
+        .into_stream()?;
+    let mut done = Done { rows: 0, bytes: 0 };
+    while let Some(chunk) = stream.next().await {
+        let (rows, bytes) = chunk?;
+        done.rows += rows;
+        done.bytes += bytes;
+    }
+    Ok(done)
+}
+
+fn str_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .expect("an array")
+        .iter()
+        .map(|s| s.as_str().expect("a string").to_string())
+        .collect()
+}
+
+fn main() {
+    let args = parse_args();
+    let spec: Value = serde_json::from_slice(&fs::read(&args.cases).expect("cases file")).expect("cases JSON");
+    for &threads in &args.threads {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(run(&args, &spec, threads));
+    }
+}
+
+async fn run(args: &Args, spec: &Value, threads: usize) {
+    let session = VortexSession::default();
+    for case in spec["cases"].as_array().expect("cases") {
+        let name = case["name"].as_str().expect("name");
+        let data = &spec["data"][case["data"].as_str().expect("data")];
+        let path = data_path(&args.root, data["file"].as_str().expect("file"));
+        if !path.exists() {
+            eprintln!("skip {name}: {} does not exist", path.display());
+            continue;
+        }
+        let op = case["op"].as_str().expect("op");
+        let project = || Some(str_list(&data["project"]));
+        let filter = || {
+            let f = &data["filter"];
+            (f["column"].as_str().unwrap(), f["type"].as_str().unwrap(), f["lt"].as_i64().unwrap())
+        };
+        let range = || (data["range"][0].as_f64().unwrap(), data["range"][1].as_f64().unwrap());
+
+        // The scans of a case share an open file, like those of the Go and Blood harnesses.
+        let file = session.open_options().open_path(&path).await.expect("open");
+        let mut times = Vec::new();
+        let mut last = Done { rows: 0, bytes: 0 };
+        for run in 0..=args.runs {
+            let t = Instant::now();
+            let done = match op {
+                "open" => session
+                    .open_options()
+                    .open_path(&path)
+                    .await
+                    .map(|_| Done { rows: 1, bytes: 0 }),
+                "scan_full" => scan(&session, &file, threads, None, None, None).await,
+                "scan_3col" => scan(&session, &file, threads, project(), None, None).await,
+                "scan_filter" => scan(&session, &file, threads, project(), Some(filter()), None).await,
+                "scan_range" => scan(&session, &file, threads, None, None, Some(range())).await,
+                _ => panic!("operation {op}"),
+            }
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let ns = t.elapsed().as_nanos() as f64;
+            if run == 0 {
+                continue; // the warm-up
+            }
+            times.push(ns);
+            last = done;
+        }
+        for ns in times {
+            let s = ns / 1e9;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "case": name,
+                    "threads": threads,
+                    "ns_per_op": ns,
+                    "rows_per_s": last.rows as f64 / s,
+                    "mb_per_s": last.bytes as f64 / s / 1e6,
+                })
+            );
+        }
+    }
+}

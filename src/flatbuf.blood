@@ -1,0 +1,114 @@
+namespace vortex
+
+/// A flatbuffers table. Every offset is checked against the buffer before it is used.
+@derive(Copy)
+pub struct Table { b: [u8], at: u64, vt: u64, vtlen: u64 }
+
+/// A flatbuffers vector: `n` elements of `size` bytes from `at`, all inside `b`.
+@derive(Copy)
+pub struct Vector { b: [u8], at: u64, n: u64 }
+
+priv fn fb_u16(b: [u8], at: u64) -> u64 fails { Error } {
+    if at > b.len() || b.len() - at < 2 { fail bad("flatbuffer: read past the end") }
+    std.bytes.load_u16_le(b, at).to_u64()
+}
+
+priv fn fb_u32(b: [u8], at: u64) -> u64 fails { Error } {
+    if at > b.len() || b.len() - at < 4 { fail bad("flatbuffer: read past the end") }
+    std.bytes.load_u32_le(b, at).to_u64()
+}
+
+pub fn Table.root(b: [u8]) -> Table from { b } fails { Error } { Table.open(b, fb_u32(b, 0)?)? }
+
+pub fn Table.open(b: [u8], at: u64) -> Table from { b } fails { Error } {
+    let _ = fb_u32(b, at)?
+    let back = std.bytes.load_i32_le(b, at).to_i64()
+    let vt = at.to_i64() - back
+    if vt < 0 { fail bad("flatbuffer: vtable before the buffer") }
+    let v = vt.to_u64()
+    let n = fb_u16(b, v)?
+    if n < 4 || n > b.len() - v { fail bad("flatbuffer: vtable of $n bytes") }
+    Table { b, at, vt: v, vtlen: n }
+}
+
+/// Where field `i` is, or 0 when the table does not have it.
+pub fn Table.field(t: Table, i: u64) -> u64 {
+    let e = 4 + 2 * i
+    if e + 2 > t.vtlen { return 0 }
+    let o = std.bytes.load_u16_le(t.b, t.vt + e).to_u64()
+    if o == 0 { 0 } else { t.at + o }
+}
+
+pub fn Table.u8(t: Table, i: u64) -> u64 fails { Error } {
+    let p = t.field(i)
+    if p == 0 { return 0 }
+    if p >= t.b.len() { fail bad("flatbuffer: read past the end") }
+    t.b[p].to_u64()
+}
+
+pub fn Table.u16(t: Table, i: u64) -> u64 fails { Error } {
+    let p = t.field(i)
+    if p == 0 { 0 } else { fb_u16(t.b, p)? }
+}
+
+pub fn Table.u32(t: Table, i: u64) -> u64 fails { Error } {
+    let p = t.field(i)
+    if p == 0 { 0 } else { fb_u32(t.b, p)? }
+}
+
+pub fn Table.u64(t: Table, i: u64) -> u64 fails { Error } {
+    let p = t.field(i)
+    if p == 0 { return 0 }
+    if p > t.b.len() || t.b.len() - p < 8 { fail bad("flatbuffer: read past the end") }
+    std.bytes.load_u64_le(t.b, p)
+}
+
+pub fn Table.has(t: Table, i: u64) -> bool { t.field(i) != 0 }
+
+pub fn Table.table(t: Table, i: u64) -> Table from { t } fails { Error } {
+    let p = t.field(i)
+    if p == 0 { fail bad("flatbuffer: required field $i is missing") }
+    Table.open(t.b, p + fb_u32(t.b, p)?)?
+}
+
+/// The vector of field `i`, empty when the table does not have it.
+pub fn Table.vector(t: Table, i: u64, size: u64) -> Vector from { t } fails { Error } {
+    let p = t.field(i)
+    if p == 0 { return Vector { b: t.b, at: 0, n: 0 } }
+    let q = p + fb_u32(t.b, p)?
+    let n = fb_u32(t.b, q)?
+    if n * size > t.b.len() - q - 4 { fail bad("flatbuffer: vector of $n elements past the end") }
+    Vector { b: t.b, at: q + 4, n }
+}
+
+pub fn Table.bytes(t: Table, i: u64) -> [u8] from { t } fails { Error } {
+    let v = t.vector(i, 1)?
+    v.b[v.at..v.at + v.n]
+}
+
+pub fn Table.text(t: Table, i: u64) -> str fails { Error } { utf8(t.bytes(i)?)? }
+
+priv fn utf8(b: [u8]) -> str fails { Error } {
+    try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => fail bad("a name is not UTF-8") }
+}
+
+pub fn Vector.u16(v: Vector, i: u64) -> u64 { std.bytes.load_u16_le(v.b, v.at + 2 * i).to_u64() }
+pub fn Vector.u32(v: Vector, i: u64) -> u64 { std.bytes.load_u32_le(v.b, v.at + 4 * i).to_u64() }
+
+/// Element `i` of a vector of tables or strings: where it is.
+pub fn Vector.ref_at(v: Vector, i: u64) -> u64 {
+    let p = v.at + 4 * i
+    p + std.bytes.load_u32_le(v.b, p).to_u64()
+}
+
+pub fn Vector.table(v: Vector, i: u64) -> Table from { v } fails { Error } {
+    if i >= v.n { fail bad("child $i is missing, there are ${v.n}") }
+    Table.open(v.b, v.ref_at(i))?
+}
+
+pub fn Vector.text(v: Vector, i: u64) -> str fails { Error } {
+    let p = v.ref_at(i)
+    let n = fb_u32(v.b, p)?
+    if n > v.b.len() - p - 4 { fail bad("flatbuffer: string past the end") }
+    utf8(v.b[p + 4..p + 4 + n])?
+}

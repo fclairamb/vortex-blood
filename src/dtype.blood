@@ -1,0 +1,118 @@
+namespace vortex
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Null, Bool, Prim, Decimal, Utf8, Binary, Struct, List, FixedSizeList, Map, Extension, Variant }
+
+/// The type of a number.
+@derive(Copy, Eq, Show)
+pub enum PType { U8, U16, U32, U64, I8, I16, I32, I64, F16, F32, F64 }
+
+pub fn PType.of(n: u64) -> PType {
+    match n {
+        0 => .U8, 1 => .U16, 2 => .U32, 3 => .U64,
+        4 => .I8, 5 => .I16, 6 => .I32, 7 => .I64,
+        8 => .F16, 9 => .F32, _ => .F64,
+    }
+}
+
+/// Bytes per value.
+pub fn PType.width(p: PType) -> u64 {
+    match p {
+        .U8 | .I8 => 1,
+        .U16 | .I16 | .F16 => 2,
+        .U32 | .I32 | .F32 => 4,
+        .U64 | .I64 | .F64 => 8,
+    }
+}
+
+pub fn PType.signed(p: PType) -> bool { p is .I8 | .I16 | .I32 | .I64 }
+pub fn PType.float(p: PType) -> bool { p is .F16 | .F32 | .F64 }
+
+/// A logical type. `kids` are the fields of a struct, the element of a list, the
+/// `{key, value}` struct of a map, or the storage of an extension.
+pub struct DType {
+    kind: Kind,
+    nullable: bool = false,
+    ptype: PType = PType.U8,
+    precision: u64 = 0,
+    scale: i64 = 0,
+    size: u64 = 0,
+    /// The id of an extension, like `vortex.timestamp`.
+    id: str = "",
+    meta: Vec<u8> = [],
+    names: Vec<str> = [],
+    kids: Vec<DType> = [],
+}
+
+priv fn prim_type(p: PType) -> DType { DType { kind: Kind.Prim, ptype: p } }
+
+/// The type the values are stored as: extensions are their storage.
+pub fn DType.storage(t: view DType) -> view DType from { t } {
+    if t.kind == Kind.Extension { DType.storage(t.kids[0]) } else { t }
+}
+
+/// The index of a field of a struct, by name.
+pub fn DType.field(t: DType, name: str) -> Option<u64> {
+    for i in 0..t.names.len() { if t.names[i] == name { return .Some(i) } }
+    .None
+}
+
+/// Reads the flatbuffers form of a type. `budget` bounds the tables read: a hostile file can
+/// point to the same table from many places.
+pub fn DType.read(w: Table, depth: u64, mut budget: u64) -> DType fails { Error } {
+    if depth > 64 { fail bad("a type nested deeper than 64") }
+    if budget == 0 { fail bad("a type that repeats itself") }
+    budget -= 1
+    let arm = w.u8(0)?
+    let v = w.table(1)?
+    match arm {
+        1 => DType { kind: Kind.Null, nullable: true },
+        2 => DType { kind: Kind.Bool, nullable: v.u8(0)? != 0 },
+        3 => {
+            let p = v.u8(0)?
+            if p > 10 { fail bad("primitive type $p") }
+            DType { kind: Kind.Prim, ptype: PType.of(p), nullable: v.u8(1)? != 0 }
+        },
+        4 => {
+            let s = v.u8(1)?.to_i64()
+            DType { kind: Kind.Decimal, precision: v.u8(0)?, scale: if s > 127 { s - 256 } else { s }, nullable: v.u8(2)? != 0 }
+        },
+        5 => DType { kind: Kind.Utf8, nullable: v.u8(0)? != 0 },
+        6 => DType { kind: Kind.Binary, nullable: v.u8(0)? != 0 },
+        7 => {
+            let names = v.vector(0, 4)?
+            let types = v.vector(1, 4)?
+            if names.n != types.n { fail bad("a struct of ${names.n} names and ${types.n} types") }
+            let t = DType { kind: Kind.Struct, nullable: v.u8(2)? != 0 }
+            for i in 0..names.n {
+                t.names.push(names.text(i)?)
+                t.kids.push(DType.read(types.table(i)?, depth + 1, mut budget)?)
+            }
+            t
+        },
+        8 => DType { kind: Kind.List, nullable: v.u8(1)? != 0, kids: [DType.read(v.table(0)?, depth + 1, mut budget)?] },
+        9 => {
+            let s = DType.read(v.table(1)?, depth + 1, mut budget)?
+            DType { kind: Kind.Extension, nullable: s.nullable, id: v.text(0)?, meta: v.bytes(2)?.to_vec(), kids: [move s] }
+        },
+        10 => {
+            let e = DType.read(v.table(0)?, depth + 1, mut budget)?
+            DType { kind: Kind.FixedSizeList, size: v.u32(1)?, nullable: v.u8(2)? != 0, kids: [move e] }
+        },
+        11 => DType { kind: Kind.Variant, nullable: v.u8(0)? != 0 },
+        13 => {
+            let k = DType.read(v.table(0)?, depth + 1, mut budget)?
+            let x = DType.read(v.table(1)?, depth + 1, mut budget)?
+            let entry = DType { kind: Kind.Struct, names: ["key", "value"], kids: [move k, move x] }
+            DType { kind: Kind.Map, nullable: v.u8(3)? != 0, kids: [move entry] }
+        },
+        12 => fail unsupported("union types"),
+        _ => fail bad("type kind $arm"),
+    }
+}
+
+/// How many ticks of a timestamp make a second.
+pub fn DType.ticks(t: DType) -> u64 fails { Error } {
+    if t.id != "vortex.timestamp" || t.meta.len() == 0 || t.meta[0] > 3 { fail bad("not a timestamp") }
+    match t.meta[0] { 0 => 1_000_000_000, 1 => 1_000_000, 2 => 1000, _ => 1 }
+}

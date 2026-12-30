@@ -1,0 +1,28 @@
+/// Reads Vortex columnar files. Start with `File.open`, then `File.scan`.
+namespace vortex
+
+/// Why a file cannot be read.
+pub enum Error {
+    /// The bytes break the format. Nothing read from the file can be trusted.
+    Corrupt { msg: str },
+    /// The file is fine, but it uses something this reader does not know.
+    Unsupported { msg: str },
+    /// The caller asked for something that does not exist, like an unknown column.
+    Usage { msg: str },
+    /// The system could not read the file.
+    Io { msg: str },
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Corrupt { msg } => "corrupt file: $msg",
+        .Unsupported { msg } => "unsupported: $msg",
+        .Usage { msg } | .Io { msg } => "$msg",
+    }
+}
+
+@cold
+priv fn bad(move msg: str) -> Error { Error.Corrupt { msg: move msg } }
+
+@cold
+priv fn unsupported(move msg: str) -> Error { Error.Unsupported { msg: move msg } }
