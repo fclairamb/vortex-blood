@@ -258,7 +258,7 @@ priv fn squeeze(x: At, n: Nums, mut tools: Tools) -> Tree {
         // The array is its own sample.
         let y = x
         y.trial = true
-        let (best, cost) = smallest(y, n, f, list, mut tools)
+        let (best, cost) = smallest(y, n, f, rows, list, mut tools)
         if best == Scheme.Plain || cost >= plain { return leaf(x, n) }
         return apply(x, best, n, f, mut tools) ?? leaf(x, n)
     }
@@ -271,7 +271,7 @@ priv fn squeeze(x: At, n: Nums, mut tools: Tools) -> Tree {
         if count_ones(s.nulls) == 0 { s.nulls = [] }
         let y = x
         y.trial = true
-        smallest(y, s, facts(s), list, mut tools).0
+        smallest(y, s, facts(s), rows, list, mut tools).0
     }
     if best == Scheme.Plain { return leaf(x, n) }
     match apply(x, best, n, f, mut tools) {
@@ -280,8 +280,10 @@ priv fn squeeze(x: At, n: Nums, mut tools: Tools) -> Tree {
     }
 }
 
-/// The best of the candidates, all built on `n`, and its cost.
-priv fn smallest(x: At, n: Nums, f: Facts, list: [Scheme], mut tools: Tools) -> (Scheme, u64) {
+/// The best of the candidates, all built on `n`, a sample of `rows` rows, and its cost. The bins of
+/// Pco do not grow with the rows, so they count for the share of the rows the sample has.
+@overflow(wrap)
+priv fn smallest(x: At, n: Nums, f: Facts, rows: u64, list: [Scheme], mut tools: Tools) -> (Scheme, u64) {
     let best = Scheme.Plain
     let cost = n.cost()
     let spread = (0u64, 0u64)
@@ -293,7 +295,8 @@ priv fn smallest(x: At, n: Nums, f: Facts, list: [Scheme], mut tools: Tools) -> 
             if s == Scheme.Sparse && 10 * (n.v.len() - f.valid) <= 9 * n.v.len() && (10 * spread.1 < 9 * f.valid || spread.1 == f.valid) { continue }
         }
         if apply(x, s, n, f, mut tools) is .Some(t) {
-            let k = t.cost()
+            let fixed: u64 = if s == Scheme.Pco { t.bufs[0].size } else { 0 }
+            let k = t.cost() - fixed + (fixed * n.v.len() + rows - 1) / rows
             if k < cost {
                 best = s
                 cost = k

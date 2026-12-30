@@ -1,0 +1,308 @@
+/// Statistics of a column: one row for each block of 8192 rows. A reader skips the blocks that
+/// cannot have a row it looks for.
+namespace vortex
+
+/// Texts are cut to this many bytes.
+priv const BOUND: u64 = 64
+
+/// The smallest and the largest value of each block, and the number of nulls and of NaNs.
+pub struct Zones { n: u64 = 0, min: Col = Col {}, max: Col = Col {}, unknown: Vec<u8> = [], rows_null: Vec<u64> = [], nans: Vec<u64> = [], some: bool = false }
+
+/// The type of the values that have an order, or nothing: only their nulls are counted.
+priv fn stat_type(t: DType) -> Option<DType> {
+    match t.kind {
+        .Bool | .Prim | .Decimal | .Utf8 | .Binary => .Some(t.clone()),
+        .Extension => if (t.id == "vortex.date" || t.id == "vortex.time" || t.id == "vortex.timestamp") && t.kids[0].kind == Kind.Prim { .Some(t.kids[0].clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn Zones.new(t: DType) -> Zones {
+    if stat_type(t) is .Some(s) { return Zones { min: Col.new(s), max: Col.new(s) } }
+    Zones {}
+}
+
+/// Adds a value, or a null.
+priv fn put_value(mut c: Col, b: Option<[u8]>, text: bool) {
+    c.n += 1
+    let at = c.data.len()
+    if b is .Some(v) {
+        c.data.push_bytes(v)
+        c.nulls.push(0)
+    } else {
+        if !text { for _i in 0..std.num.max(c.w, 1) { c.data.push(0) } }
+        c.nulls.push(1)
+    }
+    if text { c.spans.push(span(at, c.data.len() - at)) }
+}
+
+/// Adds a block: the rows from `lo` to the end of `col`.
+pub fn Zones.add(mut z: Zones, t: DType, col: Col, lo: u64) {
+    z.n += 1
+    let c = if t.kind == Kind.Extension { col.kids[0] } else { col }
+    if t.kind == Kind.Extension && c.kids.len() > 0 {
+        z.rows_null.push(if c.nulls.len() > 0 { count_ones(c.nulls[lo..col.n]) } else { 0 })
+        return
+    }
+    let hi = col.n
+    let nulls = if c.nulls.len() > 0 { count_ones(c.nulls[lo..hi]) } else { 0 }
+    z.rows_null.push(if t.kind == Kind.Null { hi - lo } else { nulls })
+    let s = match stat_type(t) { .Some(s) => s, .None => { return } }
+    let text = s.kind == Kind.Utf8 || s.kind == Kind.Binary
+    let nans: u64 = 0
+    let ends: Option<(u64, u64)> = .None
+    if nulls < hi - lo {
+        if text {
+            ends = text_ends(c, lo, hi)
+        } else if s.kind == Kind.Prim {
+            let r = prim_ends(s.ptype, c, lo, hi)
+            ends = r.0
+            nans = r.1
+        } else {
+            ends = wide_ends(c, std.num.max(c.w, 1), s.kind == Kind.Decimal, lo, hi)
+        }
+    }
+    if s.kind == Kind.Prim && s.ptype.float() { z.nans.push(nans) }
+    match ends {
+        .None => {
+            put_value(mut z.min, .None, text)
+            put_value(mut z.max, .None, text)
+            z.unknown.push(0)
+        },
+        .Some(e) => {
+            z.some = true
+            if !text {
+                let w = std.num.max(c.w, 1)
+                put_value(mut z.min, .Some(c.data[e.0 * w..(e.0 + 1) * w]), false)
+                put_value(mut z.max, .Some(c.data[e.1 * w..(e.1 + 1) * w]), false)
+                return
+            }
+            let utf8 = s.kind == Kind.Utf8
+            let a = text_of(c, e.0)
+            put_value(mut z.min, .Some(a[0..cut_at(a, utf8)]), true)
+            let b = text_of(c, e.1)
+            let n = cut_at(b, utf8)
+            if n == b.len() {
+                put_value(mut z.max, .Some(b), true)
+                z.unknown.push(0)
+                return
+            }
+            let up = b[0..n].to_vec()
+            if raise(mut up, utf8) {
+                put_value(mut z.max, .Some(up), true)
+                z.unknown.push(0)
+            } else {
+                put_value(mut z.max, .None, true)
+                z.unknown.push(1)
+            }
+        },
+    }
+}
+
+priv fn text_of(c: view Col, i: u64) -> [u8] from { c } { c.data[span_start(c.spans[i])..span_start(c.spans[i]) + span_len(c.spans[i])] }
+
+/// Where to cut a text: not inside a character.
+priv fn cut_at(b: [u8], utf8: bool) -> u64 {
+    if b.len() <= BOUND { return b.len() }
+    let n = BOUND
+    while utf8 && n > BOUND - 3 && b[n] & 0xc0 == 0x80 { n -= 1 }
+    n
+}
+
+/// Makes the smallest text of the same length or shorter that is above all the ones that start
+/// with `b`. False when there is none.
+@overflow(wrap)
+priv fn raise(mut b: Vec<u8>, utf8: bool) -> bool {
+    if !utf8 {
+        let i = b.len()
+        while i > 0 {
+            i -= 1
+            b[i] += 1
+            if b[i] != 0 { return true }
+        }
+        return false
+    }
+    while b.len() > 0 {
+        let at = b.len() - 1
+        while at > 0 && b[at] & 0xc0 == 0x80 { at -= 1 }
+        let size = b.len() - at
+        let r: u64 = match size { 1 => b[at].to_u64(), 2 => b[at].to_u64() & 0x1f, 3 => b[at].to_u64() & 0xf, _ => b[at].to_u64() & 7 }
+        for i in at + 1..b.len() { r = (r << 6) | (b[i].to_u64() & 0x3f) }
+        b.truncate(at)
+        if r == 0x10ffff { continue }
+        // The surrogates are not characters.
+        r = if r == 0xd7ff { 0xe000 } else { r + 1 }
+        if r < 0x80 {
+            b.push(r.to_u8())
+        } else if r < 0x800 {
+            b.push((0xc0 | (r >> 6)).to_u8())
+            b.push((0x80 | (r & 0x3f)).to_u8())
+        } else if r < 0x10000 {
+            b.push((0xe0 | (r >> 12)).to_u8())
+            b.push((0x80 | ((r >> 6) & 0x3f)).to_u8())
+            b.push((0x80 | (r & 0x3f)).to_u8())
+        } else {
+            b.push((0xf0 | (r >> 18)).to_u8())
+            b.push((0x80 | ((r >> 12) & 0x3f)).to_u8())
+            b.push((0x80 | ((r >> 6) & 0x3f)).to_u8())
+            b.push((0x80 | (r & 0x3f)).to_u8())
+        }
+        return true
+    }
+    false
+}
+
+priv fn text_ends(c: Col, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let a = NO_ROW
+    let b = NO_ROW
+    for i in lo..hi {
+        if c.is_null(i) { continue }
+        if a == NO_ROW {
+            a = i
+            b = i
+            continue
+        }
+        if c.spans[i] == c.spans[i - 1] { continue }
+        let v = text_of(c, i)
+        if v.cmp(text_of(c, a)) == Ordering.Less { a = i } else if v.cmp(text_of(c, b)) == Ordering.Greater { b = i }
+    }
+    if a == NO_ROW { .None } else { .Some((a, b)) }
+}
+
+/// The rows of the smallest and the largest number, and how many NaNs there are.
+@overflow(wrap)
+priv fn prim_ends(p: PType, c: Col, lo: u64, hi: u64) -> (Option<(u64, u64)>, u64) {
+    let v = extend(c.data[lo * c.w..hi * c.w], p)
+    let n = v.len()
+    let nans: u64 = 0
+    let least: u64 = 0
+    let most: u64 = 0
+    if !p.float() && c.nulls.len() == 0 {
+        let r = if p.signed() { range_of(v, true) } else { range_of(v, false) }
+        least = r.0
+        most = r.1
+    } else {
+        let some = false
+        let a: u64 = 0
+        let b: u64 = 0
+        let inf = low_mask(p.width() * 8 - 1 - (if p == PType.F16 { 10 } else { mantissa(p) })) << (if p == PType.F16 { 10 } else { mantissa(p) })
+        let sign = 1u64 << (p.width() * 8 - 1)
+        for i in 0..n {
+            if c.is_null(lo + i) { continue }
+            let k = v[i]
+            if p.float() {
+                if k & (sign - 1) > inf {
+                    nans += 1
+                    continue
+                }
+                k = if k & sign != 0 { sign - 1 - (k & (sign - 1)) } else { k | sign }
+            } else {
+                k = ordered(k, p.signed())
+            }
+            if !some || k < a {
+                a = k
+                least = v[i]
+            }
+            if !some || k > b {
+                b = k
+                most = v[i]
+            }
+            some = true
+        }
+        if !some { return (.None, nans) }
+    }
+    let x: u64 = 0
+    while v[x] != least || c.is_null(lo + x) { x += 1 }
+    let y: u64 = 0
+    while v[y] != most || c.is_null(lo + y) { y += 1 }
+    (.Some((lo + x, lo + y)), nans)
+}
+
+/// Like `prim_ends`, for values of `w` bytes.
+priv fn wide_ends(c: Col, w: u64, signed: bool, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let a = NO_ROW
+    let b = NO_ROW
+    for i in lo..hi {
+        if c.is_null(i) { continue }
+        if a == NO_ROW {
+            a = i
+            b = i
+            continue
+        }
+        if wide_less(c.data, w, signed, i, a) { a = i } else if wide_less(c.data, w, signed, b, i) { b = i }
+    }
+    if a == NO_ROW { .None } else { .Some((a, b)) }
+}
+
+@inline
+@overflow(wrap)
+priv fn wide_less(d: [u8], w: u64, signed: bool, i: u64, j: u64) -> bool {
+    let k = w
+    while k > 0 {
+        k -= 1
+        let flip: u8 = if signed && k + 1 == w { 128 } else { 0 }
+        let x = d[i * w + k] ^ flip
+        let y = d[j * w + k] ^ flip
+        if x != y { return x < y }
+    }
+    false
+}
+
+/// The table of the statistics: its type and its columns, and the message that says what they are.
+pub fn Zones.table(move z: Zones, t: DType) -> (DType, Col, Vec<u8>) {
+    let Zones { n, min, max, unknown, rows_null, nans, some } = move z
+    let dt = DType { kind: Kind.Struct }
+    let c = Col { n }
+    let meta: Vec<u8> = [1]
+    put_field(mut meta, 1, BLOCK_ROWS)
+    let vt = t.clone()
+    vt.nullable = true
+    if vt.kind == Kind.Extension { vt.kids[0].nullable = true }
+    let text = t.kind == Kind.Utf8 || t.kind == Kind.Binary
+    if some {
+        let ext = t.kind == Kind.Extension
+        if count_ones(min.nulls) == 0 { min.nulls = [] }
+        let bound: Vec<u8> = [BOUND.to_u8(), 0, 0, 0, 0, 0, 0, 0]
+        if text {
+            let unk = DType { kind: Kind.Bool }
+            let b = Col { n, kids: [move max, Col { n, data: move unknown }] }
+            // A block without a value is a null, which is not the same as an unknown bound.
+            b.nulls = min.nulls.clone()
+            if count_ones(b.kids[0].nulls) == 0 { b.kids[0].nulls = [] }
+            dt.names.push("max")
+            dt.kids.push(DType { kind: Kind.Struct, nullable: true, names: ["bound", "unknown"], kids: [vt.clone(), move unk] })
+            c.kids.push(move b)
+            put_spec(mut meta, "vortex.bounded_max", bound)
+        } else {
+            if count_ones(max.nulls) == 0 { max.nulls = [] }
+            dt.names.push("max")
+            dt.kids.push(vt.clone())
+            c.kids.push(if ext { Col { n, kids: [move max] } } else { max })
+            put_spec(mut meta, "vortex.max", [8, 1])
+        }
+        dt.names.push("min")
+        dt.kids.push(vt.clone())
+        c.kids.push(if ext { Col { n, kids: [move min] } } else { min })
+        if text { put_spec(mut meta, "vortex.bounded_min", bound) } else { put_spec(mut meta, "vortex.min", [8, 1]) }
+    }
+    let count = prim_type(PType.U64)
+    count.nullable = true
+    if nans.len() > 0 {
+        dt.names.push("nans")
+        dt.kids.push(count.clone())
+        c.kids.push(Col { n, w: 8, data: narrowed(nans, 8) })
+        put_spec(mut meta, "vortex.nan_count", [])
+    }
+    dt.names.push("nulls")
+    dt.kids.push(move count)
+    c.kids.push(Col { n, w: 8, data: narrowed(rows_null, 8) })
+    put_spec(mut meta, "vortex.null_count", [])
+    (dt, c, meta)
+}
+
+priv fn put_spec(mut meta: Vec<u8>, id: str, options: [u8]) {
+    let m: Vec<u8> = []
+    put_bytes(mut m, 1, std.bytes.of_str(id))
+    if options.len() > 0 { put_bytes(mut m, 2, options) }
+    put_bytes(mut meta, 2, m)
+}

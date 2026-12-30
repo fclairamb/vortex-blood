@@ -268,34 +268,34 @@ priv fn views_tree(c: Texts) -> Tree {
 }
 
 /// Encodes a column. `level` says how hard to try.
-priv fn encode(t: DType, move c: Col, level: Level, mut w: Tools) -> Tree fails { Error } {
+priv fn encode(t: DType, c: Col, level: Level, mut w: Tools) -> Tree fails { Error } {
     match t.kind {
         .Null => Tree { enc: Enc.Null },
         .Variant => fail unsupported("writing variant columns"),
         .Bool => encode_bools(c, level),
         .Prim => {
-            if level == Level.None { return prim_tree(std.mem.replace(mut c.data, []), c.w, c.nulls) }
+            if level == Level.None { return prim_tree(c.data.clone(), c.w, c.nulls) }
             squeeze(top(level), c.nums(t.ptype), mut w)
         },
-        .Decimal => encode_decimal(move c, level, mut w),
+        .Decimal => encode_decimal(c, level, mut w),
         .Utf8 | .Binary => {
             let v = Texts { data: c.data, spans: c.spans, nulls: c.nulls }
             if level == Level.None { views_tree(v) } else { squeeze_text(top(level), t.kind == Kind.Utf8, v, mut w) }
         },
         .Extension => {
-            let s = std.mem.replace(mut c.kids[0], Col {})
-            if level != Level.None && t.id == "vortex.timestamp" && s.w == 8 { return encode_time(t, move s, level, mut w)? }
-            Tree { enc: Enc.Ext, kids: [encode(t.kids[0], move s, level, mut w)?] }
+            let s = c.kids[0]
+            if level != Level.None && t.id == "vortex.timestamp" && s.w == 8 { return encode_time(t, s, level, mut w)? }
+            Tree { enc: Enc.Ext, kids: [encode(t.kids[0], s, level, mut w)?] }
         },
         .FixedSizeList => {
-            let out = Tree { enc: Enc.FixedSizeList, kids: [encode(t.kids[0], std.mem.replace(mut c.kids[0], Col {}), level, mut w)?] }
+            let out = Tree { enc: Enc.FixedSizeList, kids: [encode(t.kids[0], c.kids[0], level, mut w)?] }
             put_valid(mut out.kids, c.nulls)
             out
         },
         .Struct => {
             let out = Tree { enc: Enc.Struct }
             put_valid(mut out.kids, c.nulls)
-            for i in 0..t.kids.len() { out.kids.push(encode(t.kids[i], std.mem.replace(mut c.kids[i], Col {}), level, mut w)?) }
+            for i in 0..t.kids.len() { out.kids.push(encode(t.kids[i], c.kids[i], level, mut w)?) }
             out
         },
         .List => {
@@ -304,7 +304,7 @@ priv fn encode(t: DType, move c: Col, level: Level, mut w: Tools) -> Tree fails 
             let ends: Vec<u64> = Vec.with_capacity(c.n + 1)
             ends.push(0)
             for s in c.spans { ends.push(span_start(s) + span_len(s)) }
-            let out = Tree { enc: Enc.List, kids: [encode(t.kids[0], std.mem.replace(mut c.kids[0], Col {}), level, mut w)?] }
+            let out = Tree { enc: Enc.List, kids: [encode(t.kids[0], c.kids[0], level, mut w)?] }
             put_num(mut out.meta, 1, n)
             put_num(mut out.meta, 2, ptype_num(p))
             out.kids.push(encode_ints(p, move ends, level, mut w))
@@ -319,7 +319,7 @@ priv fn encode(t: DType, move c: Col, level: Level, mut w: Tools) -> Tree fails 
                 starts.push(span_start(s))
                 sizes.push(span_len(s))
             }
-            let list = Tree { enc: Enc.ListView, kids: [encode(t.kids[0], std.mem.replace(mut c.kids[0], Col {}), level, mut w)?] }
+            let list = Tree { enc: Enc.ListView, kids: [encode(t.kids[0], c.kids[0], level, mut w)?] }
             put_num(mut list.meta, 1, n)
             put_num(mut list.meta, 2, 2)
             put_num(mut list.meta, 3, 2)
@@ -382,7 +382,7 @@ priv fn narrow_signed(lo: i64, hi: i64) -> PType {
 
 /// Decimals that fit in 64 bits are integers of the narrowest type.
 @overflow(wrap)
-priv fn encode_decimal(move c: Col, level: Level, mut w: Tools) -> Tree {
+priv fn encode_decimal(c: Col, level: Level, mut w: Tools) -> Tree {
     if level != Level.None {
         if small_decimals(c) is .Some(v) {
             let lo: i64 = 0
@@ -398,7 +398,7 @@ priv fn encode_decimal(move c: Col, level: Level, mut w: Tools) -> Tree {
             return t
         }
     }
-    let t = Tree { enc: Enc.Decimal, bufs: [Buf.new(std.mem.replace(mut c.data, []), std.num.min(c.w, 16))] }
+    let t = Tree { enc: Enc.Decimal, bufs: [Buf.new(c.data.clone(), std.num.min(c.w, 16))] }
     put_num(mut t.meta, 1, std.u64.trailing_zeros(c.w))
     put_valid(mut t.kids, c.nulls)
     t
@@ -420,7 +420,7 @@ priv fn small_decimals(c: Col) -> Option<Vec<u64>> {
 
 /// Timestamps as days, seconds of the day and ticks, or as integers when that is smaller.
 @overflow(wrap)
-priv fn encode_time(t: DType, move c: Col, level: Level, mut w: Tools) -> Tree fails { Error } {
+priv fn encode_time(t: DType, c: Col, level: Level, mut w: Tools) -> Tree fails { Error } {
     let ticks = t.ticks()?.to_i64()
     let n = c.nums(PType.I64)
     let days = Nums { p: PType.I64, v: Vec.with_capacity(c.n), nulls: n.nulls.clone() }

@@ -170,7 +170,7 @@ priv fn smallest_text(x: At, utf8: bool, t: Texts, rows: u64, list: [Scheme], mu
         let o = apply_text(x, utf8, s, t, mut tools)
         let fixed: u64 = match o.enc {
             .Fsst => o.bufs[0].size + o.bufs[1].size,
-            .OnPair => o.bufs[0].size + o.kids[0].cost() - NODE - BUFFER,
+            .OnPair => o.bufs[0].size + o.kids[0].cost() - NODE - BUFFER + padding(o.kids[2], t.spans.len() + 1),
             _ => 0,
         }
         let k = o.cost() - fixed + (fixed * t.spans.len() + rows - 1) / rows
@@ -180,6 +180,14 @@ priv fn smallest_text(x: At, utf8: bool, t: Texts, rows: u64, list: [Scheme], mu
         }
     }
     (best, cost)
+}
+
+/// What fills the last block of a packed array of `n` numbers. The offsets of a sample of 1024 texts
+/// are 1025, so half of their two blocks is empty.
+priv fn padding(t: Tree, n: u64) -> u64 {
+    if t.enc != Enc.BitPacked { return 0 }
+    let full = (n + BLOCK - 1) / BLOCK * BLOCK
+    t.bufs[0].size * (full - n) / full
 }
 
 priv fn apply_text(x: At, utf8: bool, s: Scheme, t: Texts, mut tools: Tools) -> Tree {

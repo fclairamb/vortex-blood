@@ -10,7 +10,7 @@ priv const CHUNK_BYTES: u64 = 1 << 20
 /// Rows taken from the input at a time, which bounds the memory.
 priv const STEP_ROWS: u64 = 16 * BLOCK_ROWS
 
-/// Chunks that wait before they are encoded together. The file does not depend on `threads`.
+/// Chunks that wait before they are encoded together.
 priv const QUEUE: u64 = 32
 
 @derive(Copy)
@@ -26,28 +26,24 @@ pub struct Packed { bytes: Vec<u8> = [], align: u64 = 1, encs: Vec<(u64, Enc)> =
 @derive(Copy)
 pub struct Chunk { rows: u64, seg: u64 }
 
-pub struct Field { t: DType, open: Col, chunks: Vec<Chunk> = [], rows: u64 = 0 }
-
 pub struct Writer {
     level: Level,
     threads: u64,
     schema: DType,
     fields: Vec<Field> = [],
-    jobs: Vec<Pending> = [],
     /// Bytes ready to be taken by `take`, and how many were taken before.
     out: Vec<u8> = [],
     taken: u64 = 0,
     /// Segments: where they start, their length, the log2 of their alignment.
     segs: Vec<(u64, u64, u64)> = [],
     encs: Vec<Enc> = [],
-    next: u64 = 0,
     rows: u64 = 0,
 }
 
 pub fn Writer.new(schema: DType, o: Options) -> Writer fails { Error } {
     if schema.kind != Kind.Struct || schema.nullable { fail unsupported("writing rows that are not a struct, or that can be null") }
     let w = Writer { level: o.level, threads: o.threads, schema: schema.clone(), out: b"VTXF".to_vec() }
-    for t in schema.kids { w.fields.push(Field { t: t.clone(), open: Col.new(t) }) }
+    for t in schema.kids { w.fields.push(Field.new(t, o.level)) }
     w
 }
 
@@ -67,52 +63,70 @@ pub fn Writer.write(mut w: Writer, cols: [Arr], env: Env) needs { std.tasks.Task
     let at: u64 = 0
     while at < n {
         let step = std.num.min(n - at, STEP_ROWS)
-        for i in 0..cols.len() {
-            let done = at
-            while done < at + step {
-                let room = BLOCK_ROWS - w.fields[i].open.n % BLOCK_ROWS
-                let k = std.num.min(room, at + step - done)
-                w.fields[i].open.add(w.schema.kids[i], cols[i], env, done, k)?
-                done += k
-                if k == room { w.block(i, false) }
-            }
-        }
-        if w.jobs.len() >= QUEUE { w.flush()? }
+        let from = at
+        w.each(cols, env, from, step)
+        w.collect(false)?
         at += step
     }
     w.rows += n
 }
 
-/// Ends a block of column `i`, and the chunk when it is large enough or when nothing follows.
-priv fn Writer.block(mut w: Writer, i: u64, last: bool) {
-    let n = w.fields[i].open.n
-    if n == 0 || (!last && w.fields[i].open.size() < CHUNK_BYTES) { return }
-    let c = std.mem.replace(mut w.fields[i].open, Col.new(w.schema.kids[i]))
-    let seg = w.job(w.schema.kids[i].clone(), move c)
-    w.fields[i].chunks.push(Chunk { rows: n, seg })
-}
-
-priv fn Writer.job(mut w: Writer, move t: DType, move c: Col) -> u64 {
-    w.jobs.push(Pending { t: move t, c: move c })
-    w.next += 1
-    w.next - 1
-}
-
-/// Encodes the jobs that wait, and writes their segments.
-priv fn Writer.flush(mut w: Writer) needs { std.tasks.Tasks } fails { Error } {
-    let jobs = std.mem.replace(mut w.jobs, [])
-    let work = Tools {}
-    for j in move jobs {
-        let Pending { t, c } = move j
-        let tree = encode(t, move c, w.level, mut work)?
-        let p = pack_tree(move tree)
-        w.segment(move p)
+/// Adds rows `lo..lo + n` to every column, or ends the columns when `n` is 0. Several threads
+/// share the columns.
+priv fn Writer.each(mut w: Writer, cols: [Arr], env: Env, lo: u64, n: u64) needs { std.tasks.Tasks } {
+    let count = w.fields.len()
+    if w.threads == 1 || count == 1 {
+        for i in 0..count { w.fields[i].step(cols, i, env, lo, n) }
+        return
     }
+    let part = if w.threads == 0 { 1 } else { (count + w.threads - 1) / w.threads }
+    std.tasks.par_for_chunks_mut(mut w.fields, part) { (k: u64, mut some: [Field]) -> () => for i in 0..some.len() { some[i].step(cols, k * part + i, env, lo, n) } }
+}
+
+/// Encodes the chunks that are ready when there are enough of them, and writes their segments, a
+/// column after the other. The file does not depend on the number of threads.
+priv fn Writer.collect(mut w: Writer, last: bool) needs { std.tasks.Tasks } fails { Error } {
+    let ready: u64 = 0
+    for i in 0..w.fields.len() {
+        let failed = std.mem.replace(mut w.fields[i].failed, .None)
+        if move failed is .Some(e) { fail move e }
+        ready += w.fields[i].jobs.len()
+    }
+    if ready == 0 || (!last && ready < QUEUE) { return }
+    let jobs: Vec<Pending> = []
+    for i in 0..w.fields.len() {
+        let some = std.mem.replace(mut w.fields[i].jobs, [])
+        for j in move some {
+            w.fields[i].segs.push(w.segs.len() + jobs.len())
+            jobs.push(move j)
+        }
+    }
+    let width = std.num.min(if w.threads == 0 { std.tasks.Tasks.width() } else { w.threads }, jobs.len())
+    let level = w.level
+    let next = std.sync.Atomic.new<u64>(0)
+    let made = std.tasks.run_workers(width) { (_k: u64) -> Vec<(u64, Packed)> =>
+        let tools = Tools {}
+        let out: Vec<(u64, Packed)> = []
+        loop {
+            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if i >= jobs.len() { return out }
+            let p = try { pack_tree(encode(jobs[i].t, jobs[i].c, level, mut tools)?) } catch { e => Packed { error: .Some(move e) } }
+            out.push((i, move p))
+        }
+    }
+    let all: Vec<Packed> = []
+    for _i in 0..jobs.len() { all.push(Packed {}) }
+    for l in move made { for x in move l {
+        let (i, p) = move x
+        all[i] = move p
+    } }
+    for p in move all { w.segment(move p)? }
 }
 
 /// Writes a segment, and gives their numbers to the encodings it uses.
-priv fn Writer.segment(mut w: Writer, move p: Packed) {
-    let Packed { bytes, align, encs, .. } = move p
+priv fn Writer.segment(mut w: Writer, move p: Packed) fails { Error } {
+    let Packed { bytes, align, encs, error } = move p
+    if move error is .Some(e) { fail move e }
     for e in encs {
         let k: u64 = 0
         while k < w.encs.len() && w.encs[k] != e.1 { k += 1 }
@@ -132,8 +146,8 @@ priv fn Writer.place(mut w: Writer, b: [u8], align: u64) -> u64 {
 
 /// Writes what waits and the footer. The rest of the file is what `take` gives.
 pub fn Writer.finish(mut w: Writer) needs { std.tasks.Tasks } fails { Error } {
-    for i in 0..w.fields.len() { w.block(i, true) }
-    w.flush()?
+    w.each([], Env { file: [], dicts: [] }, 0, 0)
+    w.collect(true)?
     let names = LayoutNames {}
     let types = {
         let f = Fb {}
@@ -216,16 +230,6 @@ fn LayoutNames.node(mut l: LayoutNames, mut f: Fb, id: str, rows: u64, meta: [u8
     f.field(4, segs)
     f.num(0, 2, k)
     f.close()
-}
-
-pub fn Field.layout(x: Field, mut f: Fb, mut names: LayoutNames) -> u64 {
-    let kids: Vec<u64> = []
-    let rows: u64 = 0
-    for c in x.chunks {
-        kids.push(names.node(mut f, "vortex.flat", c.rows, [], [], .Some(c.seg)))
-        rows += c.rows
-    }
-    if kids.len() == 1 { kids[0] } else { names.node(mut f, "vortex.chunked", rows, [], kids, .None) }
 }
 
 priv fn put_type(mut f: Fb, t: DType) -> u64 {

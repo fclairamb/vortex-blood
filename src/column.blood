@@ -1,0 +1,246 @@
+/// A column on its way to a file: it is cut in chunks, or written as a dictionary that its rows
+/// share when its first block has few distinct values.
+namespace vortex
+
+/// The most values of a dictionary, and their bytes.
+priv const DICT_LEN: u64 = 65535
+priv const DICT_BYTES: u64 = 1 << 20
+
+@derive(Copy, Eq)
+pub enum Mode { Unknown, Plain, Dict }
+
+/// The dictionary being built: its values, and the code of the null.
+pub struct Run { vals: Col = Col {}, null: u64 = 0xffff_ffff_ffff_ffff, bytes: u64 = 0, codes: Col = Col {}, chunks: Vec<Chunk> = [], rows: u64 = 0 }
+
+/// A dictionary that is written: where its values are, and the chunks of codes that use it.
+pub struct Dictionary { rows: u64, vals: Chunk, chunks: Vec<Chunk> }
+
+/// A column. `jobs` are the chunks to encode, and `segs` the segments of the ones before: a
+/// chunk knows its place in this list.
+pub struct Field {
+    t: DType,
+    level: Level,
+    open: Col,
+    mode: Mode = Mode.Unknown,
+    chunks: Vec<Chunk> = [],
+    run: Run = Run {},
+    runs: Vec<Dictionary> = [],
+    index: Index = Index {},
+    texts: TextIndex = TextIndex {},
+    zones: Zones,
+    zone_meta: Vec<u8> = [],
+    zone_seg: u64 = 0,
+    zone_rows: u64 = 0,
+    jobs: Vec<Pending> = [],
+    segs: Vec<u64> = [],
+    next: u64 = 0,
+    rows: u64 = 0,
+    failed: Option<Error> = .None,
+}
+
+pub fn Field.new(t: DType, level: Level) -> Field { Field { t: t.clone(), level, open: Col.new(t), zones: Zones.new(t) } }
+
+/// Adds rows `lo..lo + n` of column `i`, or ends the column when `n` is 0. An error is kept.
+pub fn Field.step(mut f: Field, cols: [Arr], i: u64, env: Env, lo: u64, n: u64) {
+    let r = if n == 0 { try f.finish() } else { try f.add(cols[i], env, lo, n) }
+    if move r is .Err(e) { f.failed = .Some(move e) }
+}
+
+/// Adds rows `lo..lo + n` of an array.
+pub fn Field.add(mut f: Field, a: Arr, env: Env, lo: u64, n: u64) fails { Error } {
+    let at = lo
+    while at < lo + n {
+        let room = BLOCK_ROWS - f.open.n % BLOCK_ROWS
+        let k = std.num.min(room, lo + n - at)
+        f.open.add(f.t, a, env, at, k)?
+        at += k
+        if k == room { f.block()? }
+    }
+    f.rows += n
+}
+
+/// Ends a block, whose rows are the last ones of `open`.
+pub fn Field.block(mut f: Field) fails { Error } {
+    let n = f.open.n
+    f.zones.add(f.t, f.open, (n - 1) / BLOCK_ROWS * BLOCK_ROWS)
+    if f.mode == Mode.Unknown { f.mode = if f.few() { Mode.Dict } else { Mode.Plain } }
+    if f.mode == Mode.Dict { f.code() } else if f.open.size() >= CHUNK_BYTES { f.cut() }
+}
+
+/// Ends the column.
+pub fn Field.finish(mut f: Field) fails { Error } {
+    if f.open.n % BLOCK_ROWS != 0 { f.block()? }
+    if f.mode == Mode.Dict { f.end_run() } else if f.open.n > 0 { f.cut() }
+    if f.rows == 0 { return }
+    let z = std.mem.replace(mut f.zones, Zones {})
+    f.zone_rows = z.n
+    let (t, c, meta) = z.table(f.t)
+    f.zone_meta = move meta
+    f.zone_seg = f.job(move t, move c)
+}
+
+pub fn Field.job(mut f: Field, move t: DType, move c: Col) -> u64 {
+    f.jobs.push(Pending { t: move t, c: move c })
+    f.next += 1
+    f.next - 1
+}
+
+/// Makes a chunk of the rows of `open`.
+pub fn Field.cut(mut f: Field) {
+    let c = std.mem.replace(mut f.open, Col.new(f.t))
+    let rows = c.n
+    let seg = f.job(f.t.clone(), move c)
+    f.chunks.push(Chunk { rows, seg })
+}
+
+/// Whether the column is written as a dictionary: when the compressor picks one for the first
+/// block, or without compression when fewer than half of its values are distinct.
+pub fn Field.few(mut f: Field) -> bool {
+    let c = f.open
+    let text = f.t.kind == Kind.Utf8 || f.t.kind == Kind.Binary
+    if !text && f.t.kind != Kind.Prim { return false }
+    if f.level != Level.None && !(f.t.kind == Kind.Prim && f.t.ptype == PType.F16) {
+        let w = Tools {}
+        let x = top(f.level)
+        x.trial = true
+        let t = if text { squeeze_text(x, f.t.kind == Kind.Utf8, Texts { data: c.data, spans: c.spans, nulls: c.nulls }, mut w) } else { squeeze(x, c.nums(f.t.ptype), mut w) }
+        return t.enc == Enc.Dict
+    }
+    let null: u64 = if c.null_count() > 0 { 1 } else { 0 }
+    let n = if text {
+        for i in 0..c.n { if !c.is_null(i) { let _ = f.texts.code(c.data, c.spans[i]) } }
+        f.texts.spans.len()
+    } else {
+        let v = extend(c.data, f.t.ptype)
+        for i in 0..c.n { if !c.is_null(i) { let _ = f.index.code(v[i]) } }
+        f.index.n
+    }
+    f.index.reset()
+    f.texts.reset()
+    2 * (n + null) < c.n
+}
+
+/// The bytes of a code: a column of bytes without nulls has at most 256 values.
+pub fn Field.code_width(f: Field) -> u64 { if f.t.kind == Kind.Prim && f.t.ptype.width() == 1 && !f.t.nullable { 1 } else { 2 } }
+
+/// Turns the rows of `open` into codes. A dictionary that is full ends, and another one starts.
+pub fn Field.code(mut f: Field) {
+    let c = std.mem.replace(mut f.open, Col.new(f.t))
+    let text = f.t.kind != Kind.Prim
+    let v = if text { [] } else { extend(c.data, f.t.ptype) }
+    let w = f.code_width()
+    let code: u64 = 0
+    // Whether `code` is the one of the row before.
+    let same = false
+    let i: u64 = 0
+    while i < c.n {
+        if f.run.vals.n == 0 && f.run.rows == 0 { f.run.vals = Col.new(f.t) }
+        let null = c.is_null(i)
+        if same && !null && !c.is_null(i - 1) && (if text { c.spans[i] == c.spans[i - 1] } else { v[i] == v[i - 1] }) {
+            put_code(mut f.run.codes, code, w)
+            i += 1
+            continue
+        }
+        let n = f.run.vals.n
+        let cost: u64 = if text { 16 + (if span_len(c.spans[i]) > VIEW_INLINE { span_len(c.spans[i]) } else { 0 }) } else { f.t.ptype.width() }
+        let full = n > 0 && (n >= DICT_LEN || f.run.bytes + cost > DICT_BYTES)
+        let new = false
+        if null {
+            new = f.run.null == NO_ROW
+            code = if new { n } else { f.run.null }
+        } else {
+            let k = if text { f.texts.code_in(f.run.vals.data, c.data, c.spans[i]) } else { f.index.code(v[i]) }
+            code = if f.run.null != NO_ROW && k >= f.run.null { k + 1 } else { k }
+            new = code == n
+        }
+        if new {
+            if full {
+                f.end_run()
+                same = false
+                continue
+            }
+            f.run.bytes += cost
+            f.learn(c, i, null, text)
+        }
+        put_code(mut f.run.codes, code, w)
+        same = true
+        i += 1
+        if f.run.codes.data.len() >= CHUNK_BYTES { f.cut_codes() }
+    }
+}
+
+priv fn put_code(mut c: Col, code: u64, w: u64) {
+    c.data.push((code & 255).to_u8())
+    if w == 2 { c.data.push((code >> 8).to_u8()) }
+    c.n += 1
+}
+
+/// Adds row `i` to the values of the dictionary.
+pub fn Field.learn(mut f: Field, c: Col, i: u64, null: bool, text: bool) {
+    let at = f.run.vals.data.len()
+    if null {
+        f.run.null = f.run.vals.n
+        f.run.vals.nulls = Vec.filled(f.run.vals.n, 0)
+    }
+    if text {
+        if !null {
+            f.run.vals.data.push_bytes(text_of(c, i))
+            let k = f.texts.spans.len() - 1
+            f.texts.spans[k] = span(at, f.run.vals.data.len() - at)
+        }
+        f.run.vals.spans.push(span(at, f.run.vals.data.len() - at))
+    } else {
+        f.run.vals.data.push_bytes(c.data[i * c.w..(i + 1) * c.w])
+    }
+    if f.run.null != NO_ROW { f.run.vals.nulls.push(if null { 1 } else { 0 }) }
+    f.run.vals.n += 1
+}
+
+pub fn Field.cut_codes(mut f: Field) {
+    let c = std.mem.replace(mut f.run.codes, Col {})
+    if c.n == 0 { return }
+    let w = f.code_width()
+    c.w = w
+    let rows = c.n
+    let seg = f.job(prim_type(if w == 1 { PType.U8 } else { PType.U16 }), move c)
+    f.run.chunks.push(Chunk { rows, seg })
+    f.run.rows += rows
+}
+
+/// Writes the values of the dictionary.
+pub fn Field.end_run(mut f: Field) {
+    f.cut_codes()
+    let Run { vals, chunks, rows, .. } = std.mem.replace(mut f.run, Run {})
+    f.index.reset()
+    f.texts.reset()
+    if rows == 0 { return }
+    let n = vals.n
+    let seg = f.job(f.t.clone(), move vals)
+    f.runs.push(Dictionary { rows, vals: Chunk { rows: n, seg }, chunks: move chunks })
+}
+
+pub fn Field.layout(x: Field, mut f: Fb, mut names: LayoutNames) -> u64 {
+    let data = if x.mode == Mode.Dict {
+        let kids: Vec<u64> = []
+        for r in x.runs {
+            let vals = names.node(mut f, "vortex.flat", r.vals.rows, [], [], .Some(x.segs[r.vals.seg]))
+            let codes = x.flat(mut f, mut names, r.chunks, r.rows)
+            let m: Vec<u8> = []
+            put_num(mut m, 1, ptype_num(if x.code_width() == 1 { PType.U8 } else { PType.U16 }))
+            put_field(mut m, 2, 0)
+            put_field(mut m, 3, 0)
+            kids.push(names.node(mut f, "vortex.dict", r.rows, m, [vals, codes], .None))
+        }
+        if kids.len() == 1 { kids[0] } else { names.node(mut f, "vortex.chunked", x.rows, [], kids, .None) }
+    } else { x.flat(mut f, mut names, x.chunks, x.rows) }
+    if x.rows == 0 { return data }
+    let zones = names.node(mut f, "vortex.flat", x.zone_rows, [], [], .Some(x.segs[x.zone_seg]))
+    names.node(mut f, "vortex.zoned", x.rows, x.zone_meta, [data, zones], .None)
+}
+
+/// The chunks of a list, or the only one.
+pub fn Field.flat(x: Field, mut f: Fb, mut names: LayoutNames, chunks: [Chunk], rows: u64) -> u64 {
+    let kids: Vec<u64> = []
+    for c in chunks { kids.push(names.node(mut f, "vortex.flat", c.rows, [], [], .Some(x.segs[c.seg]))) }
+    if kids.len() == 1 { kids[0] } else { names.node(mut f, "vortex.chunked", rows, [], kids, .None) }
+}
