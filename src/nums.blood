@@ -329,7 +329,7 @@ priv fn candidates(x: At, n: Nums, f: Facts) -> Vec<Scheme> {
         if f.long && x.takes(X_RLE) { out.push(Scheme.Rle) }
     }
     if x.compact {
-        if f.valid > 0 && width > 8 { out.push(Scheme.Pco) }
+        if f.valid > 0 && width > 8 && n.p != PType.F16 { out.push(Scheme.Pco) }
         out.push(Scheme.Zstd)
     }
     out
