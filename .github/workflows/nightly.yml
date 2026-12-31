@@ -38,4 +38,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/blood
       - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            tools/reference/target
+          key: reference-${{ runner.os }}-${{ hashFiles('tools/reference/Cargo.lock', 'tools/reference/src/**') }}
+          restore-keys: reference-${{ runner.os }}-
       - run: make random SEED=${{ github.run_number }}000 COUNT=60

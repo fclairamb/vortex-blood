@@ -28,11 +28,19 @@ jobs:
   # The reference reader opens the files our writer makes.
   interop:
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/blood
       - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            tools/reference/target
+          key: reference-${{ runner.os }}-${{ hashFiles('tools/reference/Cargo.lock', 'tools/reference/src/**') }}
+          restore-keys: reference-${{ runner.os }}-
+      - run: make reference
       - run: make interop
       - run: make random COUNT=5
 

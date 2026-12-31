@@ -166,6 +166,7 @@
       "description": "The benchmark is not a part of the library: its updates make no release.",
       "matchFileNames": [
         "bench/**",
+        "tools/**",
         ".github/**"
       ],
       "semanticCommitType": "chore"
@@ -178,6 +179,17 @@
       "matchPackageNames": [
         "vortex",
         "/^vortex-/"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "tools/reference moves by hand with .vortex-version: these follow the vortex crates.",
+      "matchFileNames": [
+        "tools/reference/Cargo.toml"
+      ],
+      "matchPackageNames": [
+        "/^arrow-/",
+        "/^parquet-/"
       ],
       "enabled": false
     }

@@ -108,7 +108,7 @@ priv fn find_slow(all: Arr, t: DType, env: Env, name: str, r: u64) -> Found {
         x = x.kids[i].clone()
         gone = gone || a.is_null(env, r)
     }
-    Found { gone, a: move a, t: x.storage().clone() }
+    Found { gone, a: move a, t: x.storage().to_owned() }
 }
 
 /// A condition for one row, computed the slow way: nothing when it is unknown.

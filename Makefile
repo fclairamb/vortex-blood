@@ -4,7 +4,7 @@ BLOOD := $(or $(wildcard $(HOME)/.blood/bin/blood),blood)
 export PATH := $(HOME)/.blood/bin:$(PATH)
 export BLOOD_TOOLCHAIN_AUTO := 1
 
-.PHONY: check lint test release guard asan tsan version build fixtures oracle compat interop random bench
+.PHONY: check lint test release guard asan tsan version build fixtures oracle compat interop random reference bench
 
 # Every blocking gate. CI runs this, run it before every push.
 check: version lint test release guard asan tsan
@@ -44,17 +44,25 @@ build:
 # The reference reader. It needs uv and network, like every target below.
 ORACLE = uv run --quiet --with vortex-data==$$(cat .vortex-version) --with pyarrow python
 
+# The Rust reference, for what the Python package cannot read: variant and union columns, and the
+# statistics of a file. It needs cargo, and takes some minutes the first time.
+REFERENCE = tools/reference/target/release/reference
+reference:
+	cargo build --release --locked --manifest-path tools/reference/Cargo.toml
+
 # Fixtures of a release (default: .vortex-version). The data files go to .cache/.
 fixtures:
 	scripts/fixtures.sh $(VERSION)
 
 # The expected values of the fixtures of the pinned release, from the reference reader.
-oracle:
+oracle: reference
 	$(ORACLE) tools/oracle/genfixtures.py testdata/fixtures/$$(cat .vortex-version)/extra
-	find testdata/fixtures/$$(cat .vortex-version) -name '*.vortex' | sort | xargs $(ORACLE) tools/oracle/oracle.py expected
+	find testdata/fixtures/$$(cat .vortex-version) -name '*.vortex' ! -name 'union*' ! -name 'variant*' | sort | xargs $(ORACLE) tools/oracle/oracle.py expected
+	$(REFERENCE) gen testdata/fixtures/$$(cat .vortex-version)/extra
+	$(REFERENCE) expected testdata/fixtures/$$(cat .vortex-version)/extra/union*.vortex testdata/fixtures/$$(cat .vortex-version)/extra/variant*.vortex
 
 # The reference reads the files we write, at the three levels.
-interop: build
+interop: build reference
 	$(ORACLE) tools/oracle/compare.py write testdata/fixtures
 
 # Reads the fixtures of every published release, and compares with the reference. The first time
@@ -68,7 +76,7 @@ compat: build
 SEED ?= 1
 COUNT ?= 20
 RANDOM_DIR = .cache/random/$(SEED)-$(COUNT)
-random: build
+random: build reference
 	mkdir -p $(RANDOM_DIR)
 	$(ORACLE) tools/oracle/random_files.py $(RANDOM_DIR) $(SEED) $$(($(SEED) + $(COUNT)))
 	$(ORACLE) tools/oracle/oracle.py expected $(RANDOM_DIR)/*.vortex
