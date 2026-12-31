@@ -398,6 +398,13 @@ async fn generate(session: &VortexSession, dir: &str) -> VortexResult<()> {
     write(session, format!("{dir}/variant_shredded.vortex"), a.into_array()).await
 }
 
+/// A count, or the bytes of a bound like in the hash.
+fn statistic(v: &Scalar) -> VortexResult<Value> {
+    let mut out = Vec::new();
+    row(v, &mut out)?;
+    Ok(Value::from(out.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
 /// Integers, and a few values that are something else.
 fn shredded_ints(n: usize) -> VortexResult<VariantArray> {
     let mut out = VariantArrayBuilder::new(n);
@@ -440,12 +447,22 @@ async fn main() -> VortexResult<()> {
             Ok(())
         }
         Some("stats") => {
+            let mut out = Map::new();
             let file = session.open_options().open_path(&args[1]).await?;
             if let Some(s) = file.file_stats() {
                 for (p, a) in s.paths().iter().zip(s.aggregates().iter()) {
-                    println!("{p} {a:?}");
+                    let name: Vec<String> = p.parts().iter().map(|f| f.as_name().unwrap_or_default().to_string()).collect();
+                    let mut entry = Map::new();
+                    for x in a.iter() {
+                        let Some(v) = x.value().clone().into_inner() else { continue };
+                        if !v.is_null() {
+                            entry.insert(x.aggregate_fn().id().to_string(), statistic(&v)?);
+                        }
+                    }
+                    out.insert(name.join("."), Value::Object(entry));
                 }
             }
+            println!("{}", Value::Object(out));
             Ok(())
         }
         _ => vortex_bail!("usage: reference gen DIR | expected FILE... | hashes FILE | stats FILE"),

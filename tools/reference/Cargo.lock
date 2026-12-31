@@ -1471,7 +1471,6 @@ dependencies = [
 name = "reference"
 version = "0.1.0"
 dependencies = [
- "arrow-array",
  "arrow-schema",
  "chrono",
  "futures",

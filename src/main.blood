@@ -30,7 +30,7 @@ priv fn command(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
         }?
     }
     if args.len() >= 2 && args[0] == "stats" {
-        let hex = args.contains("--hex")
+        let hex = args[args.len() - 1] == "--hex"
         return with_file(args[1]) { f =>
             try { for s in f.stats()? { say("${s.name} ${count_text(s.nulls)} ${count_text(s.nans)} ${bound_text(s.min, s.t, hex)?} ${bound_text(s.max, s.t, hex)?}") } }
         }?

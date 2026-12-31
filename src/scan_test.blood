@@ -95,6 +95,149 @@ priv fn slow(a: Arr, env: Env, t: DType, w: Filter, i: u64) -> bool {
     accepts(w.op, c)
 }
 
+/// A field of the table, whether a struct it is in is null in row `r`, and its type.
+struct Found { gone: bool, a: Arr, t: DType }
+
+priv fn find_slow(all: Arr, t: DType, env: Env, name: str, r: u64) -> Found {
+    let at: [u64] = find_path(t, name) ?? []
+    let a = all.clone()
+    let x = t.clone()
+    let gone = false
+    for i in at {
+        a = a.kids[i].clone()
+        x = x.kids[i].clone()
+        gone = gone || a.is_null(env, r)
+    }
+    Found { gone, a: move a, t: x.storage().clone() }
+}
+
+/// A condition for one row, computed the slow way: nothing when it is unknown.
+priv fn slow_expr(e: Expr, all: Arr, t: DType, env: Env, r: u64) -> Option<bool> {
+    match e {
+        .Compare { filter } => {
+            let x = find_slow(all, t, env, filter.column, r)
+            if x.gone { .None } else { .Some(slow(x.a, env, x.t, filter, r)) }
+        },
+        .In { column, values } => {
+            let x = find_slow(all, t, env, column, r)
+            if x.gone { return .None }
+            for v in values { if slow(x.a, env, x.t, Filter { column: column.clone(), op: Op.Eq, value: v.clone() }, r) { return .Some(true) } }
+            .Some(false)
+        },
+        .IsNull { column } => .Some(find_slow(all, t, env, column, r).gone),
+        .Columns { left, op, right } => {
+            let x = find_slow(all, t, env, left, r)
+            let y = find_slow(all, t, env, right, r)
+            if x.gone || y.gone { return .None }
+            .Some(accepts(op, compare_rows(x.a, x.t, y.a, y.t, env, r) ?? 1))
+        },
+        .And { all: list } => {
+            let out: Option<bool> = .Some(true)
+            for x in list {
+                match slow_expr(x, all, t, env, r) {
+                    .Some(v) => { if !v { return .Some(false) } },
+                    .None => { out = .None },
+                }
+            }
+            out
+        },
+        .Or { any } => slow_any(any, all, t, env, r),
+        .Not { any } => match slow_any(any, all, t, env, r) { .Some(v) => .Some(!v), .None => .None },
+    }
+}
+
+priv fn slow_any(list: [Expr], all: Arr, t: DType, env: Env, r: u64) -> Option<bool> {
+    let out: Option<bool> = .Some(false)
+    for x in list {
+        match slow_expr(x, all, t, env, r) {
+            .Some(v) => { if v { return .Some(true) } },
+            .None => { out = .None },
+        }
+    }
+    out
+}
+
+/// The numbers and the texts of a type, with the fields inside its structs.
+priv fn leaves(t: DType, name: str, mut out: Vec<str>) {
+    for i in 0..t.kids.len() {
+        let k = t.kids[i]
+        let path = if name == "" { t.names[i].clone() } else { "$name.${t.names[i]}" }
+        if k.kind == Kind.Struct { leaves(k, path, mut out) }
+        if k.kind == Kind.Utf8 || k.kind == Kind.Prim { out.push(move path) }
+    }
+}
+
+/// A value to compare with a column: the one of row `r`, when it has one.
+priv fn value_of(x: Found, env: Env, r: u64) -> Option<Value> fails { Error } {
+    if x.gone { return .None }
+    if x.t.kind == Kind.Utf8 { return .Some(.Text { v: utf8(x.a.text(env, r))? }) }
+    if x.t.ptype.float() {
+        let v = float_at(x.a.data.of(env), r, x.a.width)
+        return if v != v { .None } else { .Some(.Float { v }) }
+    }
+    let v = number_at(x.a, env, r, x.t.ptype.signed())
+    if !x.t.ptype.signed() && v >> 63 != 0 { .None } else { .Some(.Int { v: v.to_i64() }) }
+}
+
+/// Checks one condition on the first rows of a file.
+priv fn check_expr(f: File, all: Arr, e: Expr, threads: u64) -> bool needs { std.tasks.Tasks } fails { Error } {
+    let env = Env { file: f.bytes, dicts: [] }
+    let q = Query { expr: .Some(e.clone()), start: all.len / 10, end: all.len, threads }
+    let keep: Vec<bool> = []
+    for r in 0..f.rows { keep.push(r >= q.start && r < all.len && (slow_expr(e, all, f.schema, env, r) ?? false)) }
+    collect(f, q)?.cols == plain(f, q, keep)?.cols
+}
+
+test "conditions keep the same rows as a slow evaluation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let paths: Vec<str> = []
+        fixtures("testdata/fixtures", mut paths)?
+        let tried: u64 = 0
+        let nested: u64 = 0
+        for p in paths {
+            let b = std.sys.Fs.read(p)?
+            let f = File.open(b)?
+            let names: Vec<str> = []
+            leaves(f.schema, "", mut names)
+            if f.rows == 0 || names.len() == 0 { continue }
+            // The last names are the ones inside structs, when there are some.
+            let one = names[0].clone()
+            let two = names[names.len() - 1].clone()
+            if find_path(f.schema, two) is .Some(at) { if at.len() > 1 { nested += 1 } }
+            let pool = Pool {}
+            let env = Env { file: f.bytes, dicts: [] }
+            let all = f.read([], f.root()?, f.schema, 0, std.num.min(f.rows, 400), mut pool)?
+            let r = all.len / 3
+            let .Some(v) = value_of(find_slow(all, f.schema, env, one, r), env, r)? else { continue }
+            let .Some(w) = value_of(find_slow(all, f.schema, env, two, r / 2), env, r / 2)? else { continue }
+            let a = Expr.Compare { filter: Filter { column: one.clone(), op: Op.Le, value: v.clone() } }
+            let c = Expr.Compare { filter: Filter { column: two.clone(), op: Op.Ge, value: w.clone() } }
+            let list = Expr.In { column: one.clone(), values: [v.clone(), v.clone()] }
+            let null = Expr.IsNull { column: two.clone() }
+            let tests: Vec<Expr> = [
+                .And { all: [a.clone(), c.clone()] },
+                .Or { any: [a.clone(), c.clone()] },
+                .Not { any: [c.clone()] },
+                .Not { any: [a.clone(), null.clone()] },
+                .Not { any: [.And { all: [a.clone(), c.clone()] }] },
+                .Or { any: [list.clone(), null.clone(), .Compare { filter: Filter { column: two.clone(), op: Op.Eq, value: w.clone() } }] },
+                .And { all: [.Not { any: [move null] }, .Not { any: [move list] }] },
+                .Columns { left: two.clone(), op: Op.Eq, right: two.clone() },
+                .And { all: [] },
+                .Or { any: [] },
+            ]
+            for e in tests {
+                let ok = check_expr(f, all, e, 1 + 3 * (tried % 2))?
+                if !ok { dbg("$p: condition $tried on $one and $two") }
+                assert ok
+                tried += 1
+            }
+        }
+        assert tried > 200
+        assert nested > 0
+    }
+}
+
 test "filters keep the same rows as a slow comparison" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let paths: Vec<str> = []

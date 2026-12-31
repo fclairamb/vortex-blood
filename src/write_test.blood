@@ -121,6 +121,88 @@ priv fn check_edges(level: Level) needs { std.tasks.Tasks } fails { Error } {
     // The texts that start with the last character: 10,000 rows less the nulls.
     assert count_where(f, "text", Op.Gt, Value.Text { v: "u" })? == 8571
     assert count_where(f, "score", Op.Ge, Value.Float { v: 24_999.0 })? == 4
+    let low = edge_filter("id", Op.Lt, Value.Int { v: 5 })
+    let high = edge_filter("id", Op.Ge, Value.Int { v: 99_990 })
+    let middle = edge_filter("id", Op.Gt, Value.Int { v: 9 })
+    assert count_expr(f, .Or { any: [low.clone(), high.clone()] })? == 4107
+    assert count_expr(f, .And { all: [low.clone(), high.clone()] })? == 0
+    assert count_expr(f, .Not { any: [middle.clone()] })? == 8192
+    assert count_expr(f, .In { column: "id", values: [.Int { v: 50_000 }, .Int { v: 70_000 }, .Int { v: -1 }] })? == 2
+    assert count_expr(f, .IsNull { column: "text" })? == 14_286
+    // A null is not different from a text.
+    assert count_expr(f, .Not { any: [edge_filter("text", Op.Eq, Value.Text { v: "text 50000" })] })? == 85_713
+    // The filters and the condition together.
+    let c = Rowcount {}
+    f.scan(Query { filters: [Filter { column: "id", op: Op.Ge, value: .Int { v: 50_000 } }], expr: .Some(edge_filter("id", Op.Lt, Value.Int { v: 50_010 })) }, mut c)?
+    assert c.n == 10
+    check_edge_stats(f)?
+}
+
+priv fn edge_filter(column: str, op: Op, move value: Value) -> Expr { .Compare { filter: Filter { column: column.clone(), op, value: move value } } }
+
+priv fn count_expr(f: File, move e: Expr) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let c = Rowcount {}
+    f.scan(Query { expr: .Some(move e) }, mut c)?
+    c.n
+}
+
+/// The statistics of the whole file. The texts have no upper bound.
+priv fn check_edge_stats(f: File) fails { Error } {
+    let s = f.stats()?
+    assert s.len() == 3
+    assert stat_line(s[0])? == "id 0 - 0 99999"
+    assert stat_line(s[1])? == "text 14286 - text 0 -"
+    assert stat_line(s[2])? == "score 0 1000 0 24999.75" || stat_line(s[2])? == "score 0 1000 0.0 24999.75"
+}
+
+priv fn stat_line(s: ColumnStats) -> str fails { Error } {
+    "${s.name} ${count_text(s.nulls)} ${count_text(s.nans)} ${bound_text(s.min, s.t, false)?} ${bound_text(s.max, s.t, false)?}"
+}
+
+/// Whether a parent of the column `name` can be null: we say nothing of its fields.
+priv fn under_null(t: DType, name: str) -> bool {
+    let at: [u64] = find_path(t, name) ?? []
+    let x = t.clone()
+    for k in 0..at.len() {
+        x = x.kids[at[k]].clone()
+        if k + 1 < at.len() && x.nullable { return true }
+    }
+    false
+}
+
+test "the statistics of the file are the ones that Rust wrote" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let paths: Vec<str> = []
+        fixtures("testdata/fixtures", mut paths)?
+        let bounds: u64 = 0
+        let bad: u64 = 0
+        for p in paths {
+            let b = std.sys.Fs.read(p)?
+            let f = File.open(b)?
+            if f.schema.nullable { continue }
+            let want = f.stats()?
+            let out = rewrite(f, Options {})?
+            let g = File.open(out)?
+            let got = g.stats()?
+            for w in want {
+                if under_null(f.schema, w.name) { continue }
+                let same = false
+                for x in got {
+                    if x.name != w.name { continue }
+                    same = (w.nulls is .None || x.nulls == w.nulls) && (w.nans is .None || x.nans == w.nans)
+                    same = same && (w.min is .None || bound_text(x.min, x.t, true)? == bound_text(w.min, w.t, true)?)
+                    same = same && (w.max is .None || bound_text(x.max, x.t, true)? == bound_text(w.max, w.t, true)?)
+                    if x.min is .Some(_) { bounds += 1 }
+                }
+                if !same {
+                    bad += 1
+                    dbg("$p: ${w.name} is not the same")
+                }
+            }
+        }
+        assert bad == 0
+        assert bounds > 100
+    }
 }
 
 test "dictionaries that are full, bounds that are cut and NaNs" {
