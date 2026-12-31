@@ -15,7 +15,7 @@ arrow-schema = "60"
 chrono = "0.4"
 futures = "0.3"
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [workspace]
