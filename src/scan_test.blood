@@ -100,16 +100,14 @@ struct Found { gone: bool, a: Arr, t: DType }
 
 priv fn find_slow(all: Arr, t: DType, env: Env, name: str, r: u64) -> Found {
     let at: [u64] = find_path(t, name) ?? []
-    let a = all.clone()
-    let x = t.clone()
     let gone = false
-    for i in at {
-        a = a.kids[i].clone()
-        x = x.kids[i].clone()
-        gone = gone || a.is_null(env, r)
-    }
-    Found { gone, a: move a, t: x.storage().to_owned() }
+    for k in 1..at.len() + 1 { gone = gone || arr_at(all, at[0..k]).is_null(env, r) }
+    Found { gone, a: arr_at(all, at).to_owned(), t: type_at(t, at).storage().to_owned() }
 }
+
+priv fn arr_at(a: view Arr, path: [u64]) -> view Arr from { a } { if path.len() == 0 { a } else { arr_at(a.kids[path[0]], path[1..path.len()]) } }
+
+priv fn type_at(t: view DType, path: [u64]) -> view DType from { t } { if path.len() == 0 { t } else { type_at(t.kids[path[0]], path[1..path.len()]) } }
 
 /// A condition for one row, computed the slow way: nothing when it is unknown.
 priv fn slow_expr(e: Expr, all: Arr, t: DType, env: Env, r: u64) -> Option<bool> {

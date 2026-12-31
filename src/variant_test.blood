@@ -1,0 +1,101 @@
+/// Variants of every type, written and read back.
+namespace vortex
+
+priv fn name_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// 16 bytes of `v`, and `high` as the top half.
+priv fn wide(v: u64, high: u64) -> Vec<u8> { narrowed([v, high], 8) }
+
+priv fn all_variants() -> Vec<Variant> {
+    let long: Vec<u8> = Vec.filled(70, 0x61)
+    let many: Vec<VariantField> = []
+    // More than 255 fields, that are not in the order of their names.
+    for i in 0..300 { many.push(VariantField { name: name_of("f${(i * 7) % 300}"), value: .Int { v: 5 } }) }
+    let items: Vec<Variant> = []
+    for _i in 0..300 { items.push(.Text { v: long.clone() }) }
+    let out: Vec<Variant> = [
+        .Null, .Bool { v: true }, .Bool { v: false },
+        .Float { v: -1.5 }, .Text { v: [] }, .Text { v: name_of("é") }, .Text { v: long.clone() }, .Bytes { v: [0, 255] },
+        .Uuid { v: wide(1, 2) }, .Date { v: -3 }, .Time { v: 86_399_999_999 },
+        .Timestamp { v: -1, nanos: false, utc: true }, .Timestamp { v: 1, nanos: false, utc: false },
+        .Timestamp { v: 2, nanos: true, utc: true }, .Timestamp { v: 3, nanos: true, utc: false },
+        .Decimal { v: wide(12, 0), scale: 2 }, .Decimal { v: wide(12, 0), scale: 12 }, .Decimal { v: wide(12, 0), scale: 30 },
+        .Decimal { v: wide(5_000_000_000, 0), scale: 0 }, .Decimal { v: wide(7, 1), scale: 0 },
+        .List { v: [] }, .List { v: move items }, .Object { v: [] }, .Object { v: move many },
+        .Object { v: [
+            VariantField { name: name_of("b"), value: .List { v: [.Int { v: 1 }, .Null, .Object { v: [VariantField { name: name_of("a"), value: .Bool { v: true } }] }] } },
+            VariantField { name: name_of("a"), value: .Null },
+        ] },
+    ]
+    let ints: [i64; 10] = [0, -128, 127, 128, -32769, 32767, 40_000, 2_147_483_648, -2_147_483_649, 9_000_000_000_000_000_000]
+    for v in ints { out.push(.Int { v }) }
+    out
+}
+
+test "variants of every type come back the same" {
+    provide { std.tasks.PoolTasks } {
+        let values = all_variants()
+        let nulls: Vec<bool> = []
+        for i in 0..values.len() { nulls.push(i % 11 == 4) }
+        for level in [Level.None, Level.Default, Level.Compact] {
+            let w = Writer.new(DType { kind: Kind.Struct, names: ["v"], kids: [DType { kind: Kind.Variant, nullable: true }] }, Options { level })?
+            w.write([Variant.column(values, nulls)?], Env { file: b"", dicts: [] })?
+            w.finish()?
+            let b = w.take()
+            let f = File.open(b)?
+            let pool = Pool {}
+            let all = f.read([], f.root()?, f.schema, 0, f.rows, mut pool)?
+            let env = Env { file: f.bytes, dicts: [] }
+            assert all.len == values.len()
+            for i in 0..all.len {
+                assert all.kids[0].is_null(env, i) == nulls[i]
+                let want: Vec<u8> = []
+                let got: Vec<u8> = []
+                canon_variant(if nulls[i] { Variant.Null } else { values[i].clone() }, mut want)
+                canon_variant(all.kids[0].variant(env, i)?, mut got)
+                assert got == want
+            }
+        }
+    }
+}
+
+test "a variant that is cut, or that repeats itself, is an error" {
+    let meta: Vec<u8> = []
+    let value: Vec<u8> = []
+    let values = all_variants()
+    values[values.len() - 11].write(mut meta, mut value)
+    for n in 0..value.len() { assert (try Variant.read(meta, value[0..n])) is .Err(_) }
+    // A list of 200 elements that are all the list after it, 60 times.
+    let bomb: Vec<u8> = []
+    for _d in 0..60 {
+        bomb.push_bytes([3, 200])
+        for _i in 0..200 { bomb.push(0) }
+        bomb.push(1)
+    }
+    bomb.push(0)
+    let none: [u8] = NO_NAMES
+    assert (try Variant.read(none, bomb)) is .Err(_)
+}
+
+test "constants of a struct, a union and a variant" {
+    let pool = Pool {}
+    let env = Env { file: b"", dicts: [] }
+    let int = prim_type(PType.I64)
+    let text = DType { kind: Kind.Utf8, nullable: true }
+    let some: Vec<Scalar> = [.Int { v: 42 }, .Null]
+    let s = DType { kind: Kind.Struct, names: ["a", "b"], kids: [int.clone(), text.clone()] }
+    let row: Vec<u8> = []
+    let a = scalar_arr(.List { v: move some }, s, 3, mut pool)?
+    canon_row(a, env, s, 2, mut row)
+    assert row == [1u8, 1, 42, 0, 0, 0, 0, 0, 0, 0, 0]
+    let u = DType { kind: Kind.Union, names: ["a", "b"], kids: [move int, move text], tags: [9, 4] }
+    row.clear()
+    let b = scalar_arr(.Union { tag: 9, v: [.Int { v: 42 }] }, u, 3, mut pool)?
+    canon_row(b, env, u, 2, mut row)
+    assert row == [1u8, 9, 1, 42, 0, 0, 0, 0, 0, 0, 0]
+    // The type i64, then 42.
+    let c = scalar_arr(.Variant { v: [10, 4, 0x1a, 2, 8, 7, 18, 2, 0x18, 84] }, DType { kind: Kind.Variant }, 3, mut pool)?
+    row.clear()
+    canon_row(c, env, DType { kind: Kind.Variant }, 2, mut row)
+    assert row == [1u8, 2, 42, 0, 0, 0, 0, 0, 0, 0]
+}
