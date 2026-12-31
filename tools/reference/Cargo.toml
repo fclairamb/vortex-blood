@@ -1,0 +1,22 @@
+[package]
+name = "reference"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The Rust reference for the files that its Python package cannot read: the ones with variant or
+# union columns. The pins follow .vortex-version, and the arrow ones follow the vortex crates.
+[dependencies]
+vortex = { version = "=0.99.0", default-features = false, features = ["files", "zstd", "tokio", "parquet-variant"] }
+vortex-parquet-variant = "=0.99.0"
+parquet-variant = "60"
+parquet-variant-compute = "60"
+arrow-array = "60"
+arrow-schema = "60"
+chrono = "0.4"
+futures = "0.3"
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[workspace]

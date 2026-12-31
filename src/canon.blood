@@ -35,6 +35,16 @@ priv fn canon_row(a: Arr, env: Env, t: DType, i: u64, mut out: Vec<u8>) {
             out.push_bytes(v.data.of(env)[i * 16..(i + 1) * 16])
         },
         .FixedSizeList => { for k in 0..a.size { canon_row(a.kids[0], env, s.kids[0], i * a.size + k, mut out) } },
+        .Union => {
+            let tag = a.data.of(env)[i]
+            out.push(tag)
+            if s.child_of(tag) is .Some(k) { canon_row(a.kids[k], env, s.kids[k], i, mut out) }
+        },
+        .Variant => {
+            // A damaged value has a form of its own: only sound files are compared.
+            let r = try a.variant(env, i)
+            if move r is .Ok(v) { canon_variant(v, mut out) } else { out.push(255) }
+        },
         .Struct => { for k in 0..a.kids.len() { canon_row(a.kids[k], env, s.kids[k], i, mut out) } },
         _ => {},
     }

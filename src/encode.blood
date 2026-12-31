@@ -9,12 +9,15 @@ namespace vortex
 /// - `Utf8`, `Binary`: bytes in `data`, a span per value in `spans`
 /// - `List`, `Map`: elements in `kids[0]`, a span per value in `spans`
 /// - `FixedSizeList`: `kids[0]`; `Struct`: a kid per field; `Extension`: its storage in `kids[0]`
+/// - `Union`: a byte per value in `data`, a kid per variant; `Variant`: its names and its values in `kids`
 pub struct Col { n: u64 = 0, w: u64 = 0, data: Vec<u8> = [], spans: Vec<u64> = [], nulls: Vec<u8> = [], kids: Vec<Col> = [] }
 
 pub fn Col.new(t: DType) -> Col {
     let c = Col {}
     if t.kind == Kind.Prim { c.w = t.ptype.width() }
     if t.kind == Kind.Decimal { c.w = decimal_width(t.precision) }
+    if t.kind == Kind.Union { c.w = 1 }
+    if t.kind == Kind.Variant { c.kids = [Col {}, Col {}] }
     for k in t.kids { c.kids.push(Col.new(k)) }
     c
 }
@@ -62,7 +65,22 @@ pub fn Col.add(mut c: Col, t: DType, a: Arr, env: Env, lo: u64, n: u64) fails { 
     if c.nulls.len() > 0 { while c.nulls.len() < c.n { c.nulls.push(0) } }
     match t.kind {
         .Null | .Extension => {},
-        .Variant => fail unsupported("writing variant columns"),
+        .Union => {
+            let b = a.data.of(env)
+            for i in 0..n {
+                let tag = b[lo + i]
+                if c.is_null(old + i) { tag = t.tags[0] } else if t.child_of(tag) is .None { fail Error.Usage { msg: "variant $tag, which the union does not have" } }
+                c.data.push(tag)
+            }
+            for i in 0..t.kids.len() { c.kids[i].add(t.kids[i], a.kids[i], env, lo, n)? }
+        },
+        .Variant => {
+            for i in 0..n {
+                let null = c.is_null(old + i)
+                c.kids[0].put_text(if null { NO_NAMES } else { a.kids[0].text(env, lo + i) })?
+                c.kids[1].put_text(if null { [0u8] } else { a.kids[1].text(env, lo + i) })?
+            }
+        },
         .Bool => {
             let b = a.data.of(env)
             for i in 0..n { c.data.push(if bit(b, a.off + lo + i) { 1 } else { 0 }) }
@@ -131,6 +149,14 @@ pub fn Col.add(mut c: Col, t: DType, a: Arr, env: Env, lo: u64, n: u64) fails { 
     }
 }
 
+/// Adds a text that is not null.
+priv fn Col.put_text(mut c: Col, v: [u8]) fails { Error } {
+    if c.data.len() + v.len() > SPAN_MAX { fail unsupported("more than 4 GiB of text in one block") }
+    c.spans.push(span(c.data.len(), v.len()))
+    c.data.push_bytes(v)
+    c.n += 1
+}
+
 /// A buffer of a file, and what it must be aligned to.
 pub struct Buf { data: Vec<u8>, align: u64, size: u64 }
 
@@ -185,6 +211,9 @@ pub fn Enc.id(e: Enc) -> str {
         .OnPair => "vortex.onpair",
         .Zstd => "vortex.zstd",
         .Pco => "vortex.pco",
+        .Union => "vortex.union",
+        .Variant => "vortex.variant",
+        .ParquetVariant => "vortex.parquet.variant",
         _ => "",
     }
 }
@@ -279,7 +308,23 @@ priv fn views_tree(c: Texts) -> Tree {
 priv fn encode(t: DType, c: Col, level: Level, mut w: Tools) -> Tree fails { Error } {
     match t.kind {
         .Null => Tree { enc: Enc.Null },
-        .Variant => fail unsupported("writing variant columns"),
+        .Union => {
+            // The numbers of the variants have the nulls of the union.
+            let tags = if level == Level.None { prim_tree(c.data.clone(), 1, c.nulls) } else { squeeze(top(level), c.nums(PType.U8), mut w) }
+            let out = Tree { enc: Enc.Union, kids: [move tags] }
+            for i in 0..t.kids.len() { out.kids.push(encode(t.kids[i], c.kids[i], level, mut w)?) }
+            out
+        },
+        .Variant => {
+            let out = Tree { enc: Enc.ParquetVariant }
+            put_field(mut out.meta, 1, 1)
+            put_valid(mut out.kids, c.nulls)
+            for k in c.kids {
+                let v = Texts { data: k.data, spans: k.spans, nulls: k.nulls }
+                out.kids.push(if level == Level.None { views_tree(v) } else { squeeze_text(top(level), false, v, mut w) })
+            }
+            Tree { enc: Enc.Variant, kids: [move out] }
+        },
         .Bool => encode_bools(c, level),
         .Prim => {
             if level == Level.None { return prim_tree(c.data.clone(), c.w, c.nulls) }

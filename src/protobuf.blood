@@ -104,6 +104,10 @@ pub enum Scalar {
     Text { v: Vec<u8> },
     Bytes { v: Vec<u8> },
     List { v: Vec<Scalar> },
+    /// A type, then a value of this type.
+    Variant { v: Vec<u8> },
+    /// The number of the variant, and its value alone in `v`.
+    Union { tag: u64, v: Vec<Scalar> },
 }
 
 @overflow(wrap)
@@ -114,12 +118,11 @@ pub fn Scalar.read(b: [u8], depth: u64) -> Scalar fails { Error } {
     let out: Option<Scalar> = .None
     let at: u64 = 0
     while pb_next(b, mut at)? is .Some(f) {
-        if f.num == 11 || f.num == 12 { fail unsupported("variant and union values") }
-        if f.num > 10 { continue }
+        if f.num > 12 { continue }
         let want = match f.num {
             5 => Wire.Fixed32,
             6 => Wire.Fixed64,
-            7 | 8 | 9 => Wire.Bytes,
+            7 | 8 | 9 | 11 | 12 => Wire.Bytes,
             _ => Wire.Varint,
         }
         if f.wire != want { fail bad("a value has the wrong wire type") }
@@ -136,6 +139,12 @@ pub fn Scalar.read(b: [u8], depth: u64) -> Scalar fails { Error } {
             },
             8 => .Bytes { v: f.b.to_vec() },
             10 => .F16 { v: f.u.to_u16() },
+            11 => .Variant { v: f.b.to_vec() },
+            12 => {
+                let m = Msg.read(f.b)?
+                if m.num[1] > 255 { fail bad("variant ${m.num[1]} of a union") }
+                .Union { tag: m.num[1], v: [if m.has_blob(2) { Scalar.read(m.blob(2), depth + 1)? } else { .Null }] }
+            },
             _ => {
                 let items: Vec<Scalar> = []
                 let p: u64 = 0

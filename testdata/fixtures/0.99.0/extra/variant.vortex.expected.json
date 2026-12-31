@@ -1,0 +1,17 @@
+{
+  "columns": {
+    "n": {
+      "nulls": 0,
+      "sha256": "60bd8b43448d00fb72725f5440199eeedca3f3a07c1b1099b64974c4e388714a"
+    },
+    "v": {
+      "nulls": 231,
+      "sha256": "074a74336003c99da2fc41409acae786cd318bb6646258fb3c9a07fd246b23bb"
+    },
+    "w": {
+      "nulls": 0,
+      "sha256": "e05f047a84f1332a0da4b84df6a13f7757a56e13e7668603886354db5e7968b7"
+    }
+  },
+  "rows": 3000
+}

@@ -242,11 +242,13 @@ priv fn put_type(mut f: Fb, t: DType) -> u64 {
     if t.kind == Kind.Map { for k in t.kids[0].kids { kids.push(put_type(mut f, k)) } } else { for k in t.kids { kids.push(put_type(mut f, k)) } }
     let kind: u64 = match t.kind {
         .Null => 1, .Bool => 2, .Prim => 3, .Decimal => 4, .Utf8 => 5, .Binary => 6, .Struct => 7,
-        .List => 8, .Extension => 9, .FixedSizeList => 10, .Variant => 11, .Map => 13,
+        .List => 8, .Extension => 9, .FixedSizeList => 10, .Variant => 11, .Union => 12, .Map => 13,
     }
     let a: u64 = 0
     let b: u64 = 0
-    if t.kind == Kind.Struct {
+    let tags: u64 = 0
+    if t.kind == Kind.Union { tags = f.vector(t.tags, t.tags.len(), 1) }
+    if t.kind == Kind.Struct || t.kind == Kind.Union {
         let names: Vec<u64> = []
         for s in t.names { names.push(f.text(s)) }
         a = f.refs(names)
@@ -273,6 +275,12 @@ priv fn put_type(mut f: Fb, t: DType) -> u64 {
             f.field(0, a)
             f.field(1, b)
             f.num(2, 1, null)
+        },
+        .Union => {
+            f.field(0, a)
+            f.field(1, b)
+            f.field(2, tags)
+            f.num(3, 1, null)
         },
         .List => {
             f.field(0, kids[0])
