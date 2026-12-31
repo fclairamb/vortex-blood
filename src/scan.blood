@@ -1,12 +1,13 @@
 namespace vortex
 
 /// What to read: columns by name (all of them when there is none), rows `start..end`, and the
-/// filters that a row must all pass. `threads` is 0 for one per core.
+/// filters that a row must all pass, with the condition `expr` when there is one. `threads` is 0 for one per core.
 pub struct Query {
     columns: Vec<str> = [],
     start: u64 = 0,
     end: u64 = 0xffff_ffff_ffff_ffff,
     filters: Vec<Filter> = [],
+    expr: Option<Expr> = .None,
     threads: u64 = 0,
 }
 
@@ -119,13 +120,19 @@ priv fn read_rows(f: File, dicts: [Arr], u: Unit, sel: [u64], mut pool: Pool) ->
 @derive(Copy)
 pub struct Piece { unit: u64, start: u64, end: u64 }
 
-pub struct Work { plan: Plan, cols: Vec<u64>, units: Vec<Units>, preds: Vec<Pred>, pred_units: Vec<Units>, pieces: Vec<Piece> }
+pub struct Work { plan: Plan, cols: Vec<u64>, units: Vec<Units>, preds: Vec<Pred>, pred_units: Vec<Units>, pieces: Vec<Piece>,
+    /// Whether rows are left out: then every piece has all the columns.
+    filtered: bool = false,
+    cond: Option<Cond> = .None,
+    /// The columns that are planned already.
+    seen: Vec<(u64, Units)> = [],
+}
 
 pub struct Made { rows: u64, cols: Vec<Arr> }
 
 pub fn Work.run(w: Work, f: File, dicts: [Arr], i: u64, mut pool: Pool) -> Made fails { Error } {
     let p = w.pieces[i]
-    if w.preds.len() == 0 {
+    if !w.filtered {
         let u = w.plan.units[p.unit]
         return Made { rows: u.cnt, cols: [read_unit(f, dicts, u, 0, u.cnt, mut pool)?] }
     }
@@ -144,6 +151,11 @@ pub fn Work.run(w: Work, f: File, dicts: [Arr], i: u64, mut pool: Pool) -> Made 
             w.preds[k].apply(a, env, mut mask[from - p.start..to - p.start])
             pool.give(move a)
         }
+    }
+    if w.cond is .Some(c) {
+        let t = w.truth(f, dicts, c, p, mut pool)?
+        for i in 0..n { mask[i] = mask[i] & (t[i] >> 1) }
+        pool.give_bytes(move t)
     }
     let rows = selected(mask, n, mut pool)
     pool.give_bytes(move mask)
@@ -214,7 +226,7 @@ priv fn plan(f: File, q: Query, mut pool: Pool) -> Work fails { Error } {
     }
     if q.columns.len() == 0 { for i in 0..f.schema.kids.len() { w.cols.push(i) } }
     for c in w.cols { w.units.push(w.plan.column(f, c, lo, hi)?) }
-    if q.filters.len() == 0 {
+    if q.filters.len() == 0 && q.expr is .None {
         for i in 0..w.plan.units.len() {
             let u = w.plan.units[i]
             w.pieces.push(Piece { unit: i, start: u.start, end: u.start + u.cnt })
@@ -223,25 +235,38 @@ priv fn plan(f: File, q: Query, mut pool: Pool) -> Work fails { Error } {
         w.pieces.sort_by_key { p => p.start }
         return w
     }
+    w.filtered = true
+    for k in 0..w.cols.len() { w.seen.push((w.cols[k], w.units[k])) }
     let skip: Vec<Gap> = []
     let root = f.root()?
     for x in q.filters {
         let p = Pred.of(f, x)?
         // A filter on a column that is also returned uses the same units.
-        let same: Option<u64> = .None
-        for k in 0..w.cols.len() { if w.cols[k] == p.col { same = .Some(k) } }
-        w.pred_units.push(if same is .Some(k) { w.units[k] } else { w.plan.column(f, p.col, lo, hi)? })
+        let us = w.units_of(f, p.col, lo, hi)?
+        w.pred_units.push(us)
         if root.enc == LayoutEnc.Struct { gaps(f, f.field(root, f.schema, p.col)?, f.schema.kids[p.col], p, 0, lo, hi, mut pool, mut skip) }
         w.preds.push(move p)
     }
+    let first: Option<Units> = if w.pred_units.len() > 0 { .Some(w.pred_units[0]) } else { .None }
+    if q.expr is .Some(e) {
+        let c = w.cond(f, e, lo, hi)?
+        for g in cond_gaps(f, c, lo, hi, mut pool) { skip.push(g) }
+        if first is .None { first = first_units(c) }
+        w.cond = .Some(move c)
+    }
     skip.sort_by_key { g => g.start }
-    let us = w.pred_units[0]
+    // The work is cut where the chunks of the first column end. A condition can have no column.
+    let spans: Vec<(u64, u64)> = []
+    if first is .Some(us) {
+        for x in us.from..us.to { spans.push((w.plan.units[x].start, w.plan.units[x].start + w.plan.units[x].cnt)) }
+    } else if lo < hi {
+        spans.push((lo, hi))
+    }
     let g: u64 = 0
-    for x in us.from..us.to {
-        let u = w.plan.units[x]
-        let start = u.start
-        while start < u.start + u.cnt {
-            let end = std.num.min((start / PIECE_ROWS + 1) * PIECE_ROWS, u.start + u.cnt)
+    for x in 0..spans.len() {
+        let (start, stop) = spans[x]
+        while start < stop {
+            let end = std.num.min((start / PIECE_ROWS + 1) * PIECE_ROWS, stop)
             let next = end
             // Leaves out the rows at both ends that no filter can accept.
             while g < skip.len() && skip[g].start <= start {
@@ -309,7 +334,7 @@ priv fn drive<S: Sink>(
     let n = w.pieces.len()
     let failed: Option<Error> = .None
     // Work goes out in order, and only this far ahead of the rows that are given out.
-    let ahead = 2 * width + if w.preds.len() == 0 { w.cols.len() } else { 0 }
+    let ahead = 2 * width + if !w.filtered { w.cols.len() } else { 0 }
     let sent: u64 = 0
     let got: u64 = 0
     while got < n && failed is .None {
@@ -372,9 +397,9 @@ pub struct Output {
 }
 
 pub fn Output.start(mut o: Output, w: Work, rows: u64) {
-    let slots = if w.preds.len() == 0 { w.plan.units.len() } else { w.pieces.len() }
+    let slots = if !w.filtered { w.plan.units.len() } else { w.pieces.len() }
     for _i in 0..slots { o.done.push(.None) }
-    if w.preds.len() > 0 {
+    if w.filtered {
         o.next = [0]
         o.end = rows
         return
@@ -391,13 +416,13 @@ pub fn Output.start(mut o: Output, w: Work, rows: u64) {
 }
 
 pub fn Output.add(mut o: Output, w: Work, piece: u64, move m: Made) {
-    let i = if w.preds.len() == 0 { w.pieces[piece].unit } else { piece }
+    let i = if !w.filtered { w.pieces[piece].unit } else { piece }
     o.done[i] = .Some(move m)
 }
 
 /// Gives out the rows that are ready.
 pub fn Output.emit<S: Sink>(mut o: Output, w: Work, env: Env, mut on: S) {
-    if w.preds.len() > 0 {
+    if w.filtered {
         while o.next[0] < o.done.len() {
             let .Some(m) = std.mem.replace(mut o.done[o.next[0]], .None) else { return }
             o.next[0] += 1

@@ -54,6 +54,9 @@ priv const SPAN_MAX: u64 = 0xffff_ffff
 /// - `List`: elements in `kids[0]`, a span per value in `spans` from `at`
 /// - `FixedSizeList`: `size` elements per value in `kids[0]`
 /// - `Struct`: a kid per field
+/// - `Union`: the number of the variant of each value, a byte in `data`, and a kid per variant,
+///   which has a value for each row. Only the one of the variant means something.
+/// - `Variant`: the names and the value of each row, two `Binary` kids. See `Arr.variant`.
 pub struct Arr {
     kind: Kind,
     len: u64,
@@ -90,7 +93,12 @@ pub fn Arr.slice(mut a: Arr, lo: u64, n: u64) {
             let size = a.size
             for k in mut a.kids { k.slice(lo * size, n * size) }
         },
-        .Struct => { for k in mut a.kids { k.slice(lo, n) } },
+        .Struct | .Variant => { for k in mut a.kids { k.slice(lo, n) } },
+        .Union => {
+            a.data.at += lo
+            a.data.len = n
+            for k in mut a.kids { k.slice(lo, n) }
+        },
         _ => {},
     }
     a.len = n
@@ -185,7 +193,7 @@ priv fn take(a: Arr, env: Env, idx: [u64], mut pool: Pool) -> Arr fails { Error 
         out.valid = Data.owned(move bits, (n + 7) / 8)
     }
     match a.kind {
-        .Null | .Extension | .Map | .Variant => {},
+        .Null | .Extension | .Map => {},
         .Bool => {
             let bits = pool.zeros((n + 7) / 8)
             let from = a.data.of(env)
@@ -197,6 +205,12 @@ priv fn take(a: Arr, env: Env, idx: [u64], mut pool: Pool) -> Arr fails { Error 
             let to = pool.take(n * w)
             take_fixed(a.data.of(env), w, idx, mut to)
             out.data = Data.owned(move to, n * w)
+        },
+        .Union => {
+            let to = pool.take(n)
+            take_fixed(a.data.of(env), 1, idx, mut to)
+            out.data = Data.owned(move to, n)
+            for k in a.kids { out.kids.push(take(k, env, idx, mut pool)?) }
         },
         .Utf8 | .Binary => {
             let from = a.data.of(env)
@@ -236,7 +250,7 @@ priv fn take(a: Arr, env: Env, idx: [u64], mut pool: Pool) -> Arr fails { Error 
             for i in idx { for e in 0..a.size { elems.push(if i == NO_ROW { NO_ROW } else { i * a.size + e }) } }
             out.kids = [take(a.kids[0], env, elems, mut pool)?]
         },
-        .Struct => { for k in a.kids { out.kids.push(take(k, env, idx, mut pool)?) } },
+        .Struct | .Variant => { for k in a.kids { out.kids.push(take(k, env, idx, mut pool)?) } },
     }
     out
 }
@@ -287,7 +301,7 @@ priv fn concat(move parts: Vec<Arr>, empty: Arr, env: Env, mut pool: Pool) -> Ar
         out.valid = Data.owned(move bits, (total + 7) / 8)
     }
     match empty.kind {
-        .Null | .Extension | .Map | .Variant => {},
+        .Null | .Extension | .Map => {},
         .Bool => {
             let bits = pool.zeros((total + 7) / 8)
             let k: u64 = 0
@@ -348,7 +362,17 @@ priv fn concat(move parts: Vec<Arr>, empty: Arr, env: Env, mut pool: Pool) -> Ar
             out.kids = [concat(kid_of(mut parts, 0), empty.kids[0], env, mut pool)?]
         },
         .FixedSizeList => { out.kids = [concat(kid_of(mut parts, 0), empty.kids[0], env, mut pool)?] },
-        .Struct => { for f in 0..empty.kids.len() { out.kids.push(concat(kid_of(mut parts, f), empty.kids[f], env, mut pool)?) } },
+        .Union => {
+            let to = pool.take(total)
+            let o: u64 = 0
+            for p in parts {
+                to.copy_from_slice(o, p.data.of(env), 0, p.len)
+                o += p.len
+            }
+            out.data = Data.owned(move to, total)
+            for f in 0..empty.kids.len() { out.kids.push(concat(kid_of(mut parts, f), empty.kids[f], env, mut pool)?) }
+        },
+        .Struct | .Variant => { for f in 0..empty.kids.len() { out.kids.push(concat(kid_of(mut parts, f), empty.kids[f], env, mut pool)?) } },
     }
     for p in move parts { pool.give(move p) }
     out
@@ -366,7 +390,8 @@ priv fn empty_arr(t: DType) -> Arr {
     let s = t.storage()
     let a = Arr { kind: if s.kind == Kind.Map { Kind.List } else { s.kind }, len: 0, size: s.size }
     if s.kind == Kind.Prim { a.width = s.ptype.width() }
-    if s.kind == Kind.Decimal { a.width = 1 }
+    if s.kind == Kind.Decimal || s.kind == Kind.Union { a.width = 1 }
+    if s.kind == Kind.Variant { for _i in 0..2 { a.kids.push(empty_arr(binary_type())) } }
     for k in s.kids { a.kids.push(empty_arr(k)) }
     a
 }

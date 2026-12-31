@@ -11,6 +11,20 @@ priv fn dec_struct(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut 
     a
 }
 
+/// The number of the variant of each row, which also has the nulls, then the variants.
+priv fn dec_union(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Union)?
+    n.shape(0, t.kids.len() + 1)?
+    let a = kid(c, n, 0, DType { kind: Kind.Prim, nullable: t.nullable }, rows, lo, cnt, mut pool)?
+    let known: Vec<u8> = Vec.zeroed_u8(256)
+    for x in t.tags { known[x.to_u64()] = 1 }
+    let tags = a.data.of(c.env)
+    for i in 0..cnt { if known[tags[i].to_u64()] == 0 && !a.is_null(c.env, i) { fail bad("variant ${tags[i]}, which the union does not have") } }
+    a.kind = Kind.Union
+    for i in 0..t.kids.len() { a.kids.push(kid(c, n, i + 1, t.kids[i], rows, lo, cnt, mut pool)?) }
+    a
+}
+
 priv fn dec_masked(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
     if n.bufs.n != 0 || n.kids.n == 0 { fail bad("a masked array of ${n.bufs.n} buffers and ${n.kids.n} children") }
     let a = kid(c, n, 0, t, rows, lo, cnt, mut pool)?

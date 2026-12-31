@@ -6,6 +6,7 @@ pub enum Enc {
     Null, Bool, ByteBool, Primitive, Struct, Chunked, Constant, Ext, Masked, VarBin, VarBinView,
     List, ListView, FixedSizeList, Map, Decimal, DecimalByteParts, BitPacked, FoR, Rle, Delta, ZigZag,
     Sequence, RunEnd, Dict, Sparse, Alp, AlpRd, DateTimeParts, Fsst, OnPair, Zstd, Pco,
+    Union, Variant, ParquetVariant,
     Unknown,
 }
 
@@ -44,6 +45,9 @@ pub fn Enc.of(id: str) -> Enc {
         "vortex.onpair" => .OnPair,
         "vortex.zstd" => .Zstd,
         "vortex.pco" => .Pco,
+        "vortex.union" => .Union,
+        "vortex.variant" => .Variant,
+        "vortex.parquet.variant" => .ParquetVariant,
         _ => .Unknown,
     }
 }
@@ -129,6 +133,9 @@ priv fn decode(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool
         .FixedSizeList => dec_fsl(c, n, t, rows, lo, cnt, mut pool)?,
         .RunEnd => dec_runend(c, n, t, rows, lo, cnt, mut pool)?,
         .Map => dec_map(c, n, t, rows, lo, cnt, mut pool)?,
+        .Union => dec_union(c, n, t, rows, lo, cnt, mut pool)?,
+        .Variant => dec_variant(c, n, t, rows, lo, cnt, mut pool)?,
+        .ParquetVariant => dec_parquet_variant(c, n, t, rows, lo, cnt, mut pool)?,
         .Null => {
             if t.kind != Kind.Null { fail bad("a null array for a ${t.kind} column") }
             Arr { kind: Kind.Null, len: cnt }
@@ -549,6 +556,29 @@ priv fn scalar_arr(s: Scalar, t: DType, n: u64, mut pool: Pool) -> Arr fails { E
             if v.len() > 0 && n > (1u64 << 32) / v.len() { fail bad("$n lists of ${v.len()} elements") }
             let idx: Vec<u64> = Vec.filled(n, 0)
             take(one, none, idx, mut pool)?
+        },
+        .Struct => {
+            let v: [Scalar] = match s { .List { v } => v, _ => fail bad("a constant that is not a struct") }
+            if v.len() != t.kids.len() { fail bad("a constant of ${v.len()} fields, want ${t.kids.len()}") }
+            let a = Arr { kind: Kind.Struct, len: n }
+            for i in 0..v.len() { a.kids.push(scalar_arr(v[i], t.kids[i].storage(), n, mut pool)?) }
+            a
+        },
+        .Union => match s {
+            .Union { tag, v } => {
+                let .Some(k) = t.child_of(tag.to_u8()) else { fail bad("variant $tag, which the union does not have") }
+                let to = pool.take(n)
+                std.slice.fill(mut to[0..n], tag.to_u8())
+                let a = Arr { kind: Kind.Union, len: n, width: 1, data: Data.owned(move to, n) }
+                let none_of: Vec<u64> = Vec.filled(n, NO_ROW)
+                for i in 0..t.kids.len() { a.kids.push(if i == k { scalar_arr(v[0], t.kids[i].storage(), n, mut pool)? } else { take(empty_arr(t.kids[i]), none, none_of, mut pool)? }) }
+                a
+            },
+            _ => fail bad("a constant that is not a union"),
+        },
+        .Variant => match s {
+            .Variant { v } => constant_variant(v, n, mut pool)?,
+            _ => fail bad("a constant that is not a variant"),
         },
         _ => fail unsupported("a constant ${t.kind}"),
     }

@@ -1,0 +1,670 @@
+/// Variant columns: each row has its own type. The rows are in the Parquet Variant encoding, one
+/// binary with the names of the fields and one with the value. A file can also keep some fields as
+/// columns of their own ("shredded"): the reader puts them back in the values.
+namespace vortex
+
+/// A value of a variant column. Text and bytes are copied out of the file.
+pub enum Variant {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    /// `v` is a little-endian integer of 16 bytes, to divide by 10 to the power of `scale`.
+    Decimal { v: Vec<u8>, scale: u64 },
+    Text { v: Vec<u8> },
+    Bytes { v: Vec<u8> },
+    Uuid { v: Vec<u8> },
+    /// Days since 1970-01-01.
+    Date { v: i64 },
+    /// Microseconds since midnight.
+    Time { v: i64 },
+    /// Microseconds, or nanoseconds, since 1970-01-01.
+    Timestamp { v: i64, nanos: bool, utc: bool },
+    List { v: Vec<Variant> },
+    Object { v: Vec<VariantField> },
+}
+
+pub struct VariantField { name: Vec<u8>, value: Variant }
+
+/// The primitive types of the encoding.
+priv const V_NULL: u64 = 0
+priv const V_TRUE: u64 = 1
+priv const V_FALSE: u64 = 2
+priv const V_INT8: u64 = 3
+priv const V_DOUBLE: u64 = 7
+priv const V_DECIMAL4: u64 = 8
+priv const V_DECIMAL16: u64 = 10
+priv const V_DATE: u64 = 11
+priv const V_TIMESTAMP: u64 = 12
+priv const V_FLOAT: u64 = 14
+priv const V_BINARY: u64 = 15
+priv const V_STRING: u64 = 16
+priv const V_TIME: u64 = 17
+priv const V_UUID: u64 = 20
+
+/// The metadata of a value without names: version 1, sorted, no name.
+priv const NO_NAMES: [u8; 3] = [0x11, 0, 0]
+
+priv const MAX_VARIANT_DEPTH: u64 = 64
+
+/// Names are stored once and copied in each object. This is what a value can always copy.
+priv const MAX_NAMES: u64 = 1 << 26
+
+/// The bytes a value can still read, and the bytes of names it can still copy.
+struct VariantBudget { bytes: u64, names: u64 }
+
+/// The names in a metadata: `n` of them, with offsets of `size` bytes from `offs`.
+@derive(Copy)
+pub struct Names { b: [u8], size: u64, n: u64, offs: u64, text: u64 }
+
+/// `size` bytes of `b` from `at`, as a number.
+priv fn uint_at(b: [u8], at: u64, size: u64) -> u64 fails { Error } {
+    if at > b.len() || b.len() - at < size { fail bad("a variant value that is cut") }
+    let v: u64 = 0
+    for i in 0..size { v = v | (b[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+pub fn Names.read(b: [u8]) -> Names from { b } fails { Error } {
+    let head = uint_at(b, 0, 1)?
+    if head & 15 != 1 { fail bad("version ${head & 15} of the variant metadata") }
+    let size = (head >> 6) + 1
+    let n = uint_at(b, 1, size)?
+    if (n + 1) * size > b.len() - 1 - size { fail bad("$n variant names in ${b.len()} bytes") }
+    Names { b, size, n, offs: 1 + size, text: 1 + size + (n + 1) * size }
+}
+
+pub fn Names.get(k: Names, i: u64) -> [u8] from { k } fails { Error } {
+    if i >= k.n { fail bad("variant name $i, there are ${k.n}") }
+    let lo = uint_at(k.b, k.offs + i * k.size, k.size)?
+    let hi = uint_at(k.b, k.offs + (i + 1) * k.size, k.size)?
+    if lo > hi || hi > k.b.len() - k.text { fail bad("a variant name outside its metadata") }
+    k.b[k.text + lo..k.text + hi]
+}
+
+/// Reads a value from its two binaries.
+pub fn Variant.read(meta: [u8], value: [u8]) -> Variant fails { Error } {
+    let names = Names.read(meta)?
+    // The values of a sound file do not share their bytes. This bounds the ones that do.
+    let budget = VariantBudget { bytes: value.len(), names: MAX_NAMES + 64 * value.len() }
+    read_variant(names, value, 0, mut budget)?
+}
+
+/// `n` bytes from `at`, taken from the budget.
+priv fn variant_bytes(b: [u8], at: u64, n: u64, mut budget: VariantBudget) -> Vec<u8> fails { Error } {
+    if at > b.len() || n > b.len() - at { fail bad("a variant value that is cut") }
+    if n > budget.bytes { fail bad("a variant value that repeats itself") }
+    budget.bytes -= n
+    b[at..at + n].to_vec()
+}
+
+@overflow(wrap)
+priv fn signed_at(b: [u8], at: u64, size: u64) -> i64 fails { Error } {
+    let cut = (64 - 8 * size).to_i64()
+    (uint_at(b, at, size)?.to_i64() << cut) >> cut
+}
+
+priv fn read_variant(names: Names, b: [u8], depth: u64, mut budget: VariantBudget) -> Variant fails { Error } {
+    if depth > MAX_VARIANT_DEPTH { fail bad("a variant nested deeper than $MAX_VARIANT_DEPTH") }
+    let head = uint_at(b, 0, 1)?
+    if budget.bytes == 0 { fail bad("a variant value that repeats itself") }
+    budget.bytes -= 1
+    let info = head >> 2
+    match head & 3 {
+        0 => read_primitive(info, b, mut budget)?,
+        1 => .Text { v: variant_text(variant_bytes(b, 1, info, mut budget)?)? },
+        2 => {
+            let off = (info & 3) + 1
+            let id = ((info >> 2) & 3) + 1
+            let wide: u64 = if (info >> 4) & 1 == 1 { 4 } else { 1 }
+            let n = uint_at(b, 1, wide)?
+            let ids = 1 + wide
+            let offs = ids + n * id
+            let base = offs + (n + 1) * off
+            if base > b.len() { fail bad("a variant object that is cut") }
+            let out: Vec<VariantField> = []
+            for i in 0..n {
+                let name = variant_text(names.get(uint_at(b, ids + i * id, id)?)?.to_vec())?
+                if name.len() > budget.names { fail bad("a variant value that repeats its names") }
+                budget.names -= name.len()
+                let at = uint_at(b, offs + i * off, off)?
+                if at >= b.len() - base { fail bad("a variant field outside its object") }
+                out.push(VariantField { name: move name, value: read_variant(names, b[base + at..b.len()], depth + 1, mut budget)? })
+            }
+            .Object { v: move out }
+        },
+        _ => {
+            let off = (info & 3) + 1
+            let wide: u64 = if (info >> 2) & 1 == 1 { 4 } else { 1 }
+            let n = uint_at(b, 1, wide)?
+            let offs = 1 + wide
+            let base = offs + (n + 1) * off
+            if base > b.len() { fail bad("a variant list that is cut") }
+            let out: Vec<Variant> = []
+            for i in 0..n {
+                let at = uint_at(b, offs + i * off, off)?
+                if at >= b.len() - base { fail bad("a variant element outside its list") }
+                out.push(read_variant(names, b[base + at..b.len()], depth + 1, mut budget)?)
+            }
+            .List { v: move out }
+        },
+    }
+}
+
+priv fn variant_text(move v: Vec<u8>) -> Vec<u8> fails { Error } {
+    let _ = utf8(v)?
+    v
+}
+
+/// The value of a primitive type, whose header is the first byte of `b`.
+priv fn read_primitive(kind: u64, b: [u8], mut budget: VariantBudget) -> Variant fails { Error } {
+    match kind {
+        0 => .Null,
+        1 => .Bool { v: true },
+        2 => .Bool { v: false },
+        3 | 4 | 5 | 6 => .Int { v: signed_at(b, 1, 1u64 << (kind - V_INT8))? },
+        7 => .Float { v: std.f64.from_bits(uint_at(b, 1, 8)?) },
+        14 => .Float { v: std.f32.from_bits(uint_at(b, 1, 4)?.to_u32()).to_f64() },
+        8 | 9 | 10 => {
+            let scale = uint_at(b, 1, 1)?
+            if scale > 38 { fail bad("a variant decimal of scale $scale") }
+            let v = variant_bytes(b, 2, 4u64 << (kind - V_DECIMAL4), mut budget)?
+            .Decimal { v: sign_extended(v), scale }
+        },
+        11 => .Date { v: signed_at(b, 1, 4)? },
+        12 => .Timestamp { v: signed_at(b, 1, 8)?, nanos: false, utc: true },
+        13 => .Timestamp { v: signed_at(b, 1, 8)?, nanos: false, utc: false },
+        18 => .Timestamp { v: signed_at(b, 1, 8)?, nanos: true, utc: true },
+        19 => .Timestamp { v: signed_at(b, 1, 8)?, nanos: true, utc: false },
+        17 => .Time { v: signed_at(b, 1, 8)? },
+        15 => .Bytes { v: variant_bytes(b, 5, uint_at(b, 1, 4)?, mut budget)? },
+        16 => .Text { v: variant_text(variant_bytes(b, 5, uint_at(b, 1, 4)?, mut budget)?)? },
+        20 => .Uuid { v: variant_bytes(b, 1, 16, mut budget)? },
+        _ => fail unsupported("variant type $kind"),
+    }
+}
+
+/// A little-endian integer in 16 bytes.
+priv fn sign_extended(v: [u8]) -> Vec<u8> {
+    let sign: u8 = if v[v.len() - 1] >= 128 { 255 } else { 0 }
+    let out: Vec<u8> = []
+    for i in 0..16 { out.push(if i < v.len() { v[i] } else { sign }) }
+    out
+}
+
+/// The bytes of the narrowest number of 1 to 4 bytes that holds `v`.
+priv fn uint_size(v: u64) -> u64 { if v < 1 << 8 { 1 } else if v < 1 << 16 { 2 } else if v < 1 << 24 { 3 } else { 4 } }
+
+@overflow(wrap)
+priv fn put_uint(mut to: Vec<u8>, v: u64, size: u64) { for i in 0..size { to.push(((v >> (8 * i)) & 255).to_u8()) } }
+
+/// Appends the names of the objects inside `v`.
+priv fn gather_names(v: Variant, mut out: Vec<Vec<u8>>) {
+    match v {
+        .List { v: items } => { for x in items { gather_names(x, mut out) } },
+        .Object { v: fields } => {
+            for f in fields {
+                out.push(f.name.clone())
+                gather_names(f.value, mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// The places of `names` in the order of the names.
+priv fn name_order(names: [Vec<u8>]) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..names.len() { ids.push(i) }
+    ids.sort_unstable_by { (a: u64, b: u64) -> Ordering => names[a].view_of().cmp(names[b].view_of()) }
+    ids
+}
+
+/// The place of `name` in a sorted list that has it.
+priv fn name_id(names: [Vec<u8>], name: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = names.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if names[mid].view_of().cmp(name) == Ordering.Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Appends the two binaries of a value.
+pub fn Variant.write(v: Variant, mut meta: Vec<u8>, mut value: Vec<u8>) {
+    let all: Vec<Vec<u8>> = []
+    gather_names(v, mut all)
+    let names: Vec<Vec<u8>> = []
+    for i in name_order(all) { if names.len() == 0 || names[names.len() - 1] != all[i] { names.push(all[i].clone()) } }
+    let total: u64 = 0
+    for n in names { total += n.len() }
+    let size = uint_size(std.num.max(total, names.len()))
+    meta.push((0x11 | ((size - 1) << 6)).to_u8())
+    put_uint(mut meta, names.len(), size)
+    let at: u64 = 0
+    put_uint(mut meta, 0, size)
+    for n in names {
+        at += n.len()
+        put_uint(mut meta, at, size)
+    }
+    for n in names { meta.push_bytes(n) }
+    put_variant(v, names, mut value)
+}
+
+priv fn put_head(mut to: Vec<u8>, kind: u64) { to.push((kind << 2).to_u8()) }
+
+@overflow(wrap)
+priv fn put_variant(v: Variant, names: [Vec<u8>], mut to: Vec<u8>) {
+    match v {
+        .Null => put_head(mut to, V_NULL),
+        .Bool { v: on } => put_head(mut to, if on { V_TRUE } else { V_FALSE }),
+        .Int { v: x } => {
+            let k: u64 = if x >= -128 && x <= 127 { 0 } else if x >= -32768 && x <= 32767 { 1 } else if x >= -2147483648 && x <= 2147483647 { 2 } else { 3 }
+            put_head(mut to, V_INT8 + k)
+            put_uint(mut to, x.to_u64(), 1u64 << k)
+        },
+        .Float { v: x } => {
+            put_head(mut to, V_DOUBLE)
+            put_uint(mut to, x.to_bits(), 8)
+        },
+        .Decimal { v: x, scale } => {
+            // A type has as many digits as it can have after the point.
+            let k = std.num.max(decimal_kind(x), if scale <= 9 { 0 } else if scale <= 18 { 1 } else { 2 })
+            put_head(mut to, V_DECIMAL4 + k)
+            to.push(scale.to_u8())
+            to.push_bytes(x[0..4u64 << k])
+        },
+        .Text { v: x } => {
+            if x.len() < 64 { to.push(((x.len() << 2) | 1).to_u8()) } else {
+                put_head(mut to, V_STRING)
+                put_uint(mut to, x.len(), 4)
+            }
+            to.push_bytes(x)
+        },
+        .Bytes { v: x } => {
+            put_head(mut to, V_BINARY)
+            put_uint(mut to, x.len(), 4)
+            to.push_bytes(x)
+        },
+        .Uuid { v: x } => {
+            put_head(mut to, V_UUID)
+            to.push_bytes(x)
+        },
+        .Date { v: x } => {
+            put_head(mut to, V_DATE)
+            put_uint(mut to, x.to_u64(), 4)
+        },
+        .Time { v: x } => {
+            put_head(mut to, V_TIME)
+            put_uint(mut to, x.to_u64(), 8)
+        },
+        .Timestamp { v: x, nanos, utc } => {
+            put_head(mut to, (if nanos { 18 } else { V_TIMESTAMP }) + (if utc { 0 } else { 1 }))
+            put_uint(mut to, x.to_u64(), 8)
+        },
+        .List { v: items } => {
+            let body: Vec<u8> = []
+            let ends: Vec<u64> = [0]
+            for x in items {
+                put_variant(x, names, mut body)
+                ends.push(body.len())
+            }
+            let off = uint_size(body.len())
+            let wide: u64 = if items.len() > 255 { 1 } else { 0 }
+            to.push((3 | (((off - 1) | (wide << 2)) << 2)).to_u8())
+            put_uint(mut to, items.len(), if wide == 1 { 4 } else { 1 })
+            for e in ends { put_uint(mut to, e, off) }
+            to.push_bytes(body)
+        },
+        .Object { v: fields } => {
+            let mine: Vec<Vec<u8>> = []
+            for f in fields { mine.push(f.name.clone()) }
+            let order = name_order(mine)
+            let body: Vec<u8> = []
+            let ends: Vec<u64> = [0]
+            for i in order {
+                put_variant(fields[i].value, names, mut body)
+                ends.push(body.len())
+            }
+            let off = uint_size(body.len())
+            let id = uint_size(names.len())
+            let wide: u64 = if fields.len() > 255 { 1 } else { 0 }
+            to.push((2 | (((off - 1) | ((id - 1) << 2) | (wide << 4)) << 2)).to_u8())
+            put_uint(mut to, fields.len(), if wide == 1 { 4 } else { 1 })
+            for i in order { put_uint(mut to, name_id(names, mine[i]), id) }
+            for e in ends { put_uint(mut to, e, off) }
+            to.push_bytes(body)
+        },
+    }
+}
+
+/// The narrowest decimal type for `x`: 0 for 9 digits, 1 for 18 digits, 2 for more.
+priv fn decimal_kind(x: [u8]) -> u64 {
+    let lo = std.bytes.load_i64_le(x, 0)
+    let hi = std.bytes.load_i64_le(x, 8)
+    if hi != (if lo < 0 { -1 } else { 0 }) { return 2 }
+    if lo > -1_000_000_000 && lo < 1_000_000_000 { 0 } else if lo > -1_000_000_000_000_000_000 && lo < 1_000_000_000_000_000_000 { 1 } else { 2 }
+}
+
+/// A column of values, to give to a `Writer`. A row of `nulls` that is true has no value at all,
+/// which is not the same as `Variant.Null`.
+pub fn Variant.column(values: [Variant], nulls: [bool]) -> Arr fails { Error } {
+    let to = VariantRows {}
+    let bits = Vec.zeroed_u8((values.len() + 7) / 8 + PAD)
+    for i in 0..values.len() {
+        to.add(values[i])
+        if nulls.len() == 0 || !nulls[i] { set_bit(mut bits, i) }
+    }
+    let a = to.done()?
+    if nulls.len() > 0 {
+        a.nulls = true
+        a.valid = Data.owned(move bits, (values.len() + 7) / 8)
+    }
+    a
+}
+
+/// The two binaries of some rows.
+struct VariantRows { meta: Vec<u8> = [], value: Vec<u8> = [], metas: Vec<u64> = [], values: Vec<u64> = [] }
+
+fn VariantRows.add(mut r: VariantRows, v: Variant) {
+    let m = r.meta.len()
+    let x = r.value.len()
+    v.write(mut r.meta, mut r.value)
+    r.metas.push(span(m, r.meta.len() - m))
+    r.values.push(span(x, r.value.len() - x))
+}
+
+fn VariantRows.done(move r: VariantRows) -> Arr fails { Error } {
+    let VariantRows { meta, value, metas, values } = move r
+    if meta.len() > SPAN_MAX || value.len() > SPAN_MAX { fail unsupported("more than 4 GiB of variants in one array") }
+    let n = metas.len()
+    let a = Arr { kind: Kind.Variant, len: n }
+    a.kids.push(Arr { kind: Kind.Binary, len: n, data: Data { at: 0, len: meta.len(), own: move meta }, spans: move metas })
+    a.kids.push(Arr { kind: Kind.Binary, len: n, data: Data { at: 0, len: value.len(), own: move value }, spans: move values })
+    a
+}
+
+/// The value of row `i` of a variant column. A null row gives `Variant.Null`.
+pub fn Arr.variant(a: Arr, env: Env, i: u64) -> Variant fails { Error } {
+    if a.kind != Kind.Variant { fail Error.Usage { msg: "a ${a.kind} column has no variants" } }
+    if a.is_null(env, i) || a.kids[1].is_null(env, i) { return .Null }
+    Variant.read(a.kids[0].text(env, i), a.kids[1].text(env, i))?
+}
+
+priv fn binary_type() -> DType { DType { kind: Kind.Binary } }
+
+/// `vortex.parquet.variant`: the names, the values, and the shredded values, in the way of Parquet.
+priv fn dec_parquet_variant(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Variant)?
+    let m = Msg.read(n.meta)?
+    let first: u64 = 1 + (if m.num[1] != 0 { 1 } else { 0 }) + (if m.has_blob(2) { 1 } else { 0 })
+    if first == 1 { fail bad("a variant array without values") }
+    if n.bufs.n != 0 || (n.kids.n != first && n.kids.n != first + 1) { fail bad("a variant array of ${n.kids.n} children, want $first") }
+    let a = Arr { kind: Kind.Variant, len: cnt }
+    let k = n.kids.n - first
+    if k == 1 { kid_valid(c, n, 0, rows, lo, cnt, mut a, mut pool)? }
+    let meta = kid(c, n, k, binary_type(), rows, lo, cnt, mut pool)?
+    k += 1
+    // A cell has the two fields that Parquet gives to a shredded value.
+    let cell = Arr { kind: Kind.Struct, len: cnt }
+    let ct = DType { kind: Kind.Struct }
+    if m.num[1] != 0 {
+        let vt = binary_type()
+        vt.nullable = m.num[3] != 0
+        cell.kids.push(kid(c, n, k, vt, rows, lo, cnt, mut pool)?)
+        ct.names.push("value")
+        ct.kids.push(move vt)
+        k += 1
+    }
+    if m.has_blob(2) {
+        let tt = DType.read_proto(m.blob(2), 0)?
+        cell.kids.push(kid(c, n, k, tt, rows, lo, cnt, mut pool)?)
+        ct.names.push("typed_value")
+        ct.kids.push(move tt)
+    }
+    if !m.has_blob(2) && (!cell.kids[0].nulls || count_valid(cell.kids[0], c.env) == cnt) {
+        a.kids.push(move meta)
+        a.kids.push(kid_of_one(mut cell))
+        return a
+    }
+    let to = VariantRows {}
+    for i in 0..cnt {
+        if a.is_null(c.env, i) {
+            to.add(Variant.Null)
+        } else {
+            to.add(unshred(cell, ct, c.env, meta.text(c.env, i), i, 0)? ?? Variant.Null)
+        }
+    }
+    pool.give(move meta)
+    pool.give(move cell)
+    let Arr { kids, .. } = to.done()?
+    a.kids = move kids
+    a
+}
+
+/// Moves the first kid out of an array.
+priv fn kid_of_one(mut a: Arr) -> Arr { std.mem.replace(mut a.kids[0], Arr { kind: Kind.Null, len: 0 }) }
+
+/// Row `i` of a cell, a struct of a `value` and a `typed_value`, or nothing when it has none.
+priv fn unshred(cell: Arr, t: DType, env: Env, meta: [u8], i: u64, depth: u64) -> Option<Variant> fails { Error } {
+    if depth > MAX_VARIANT_DEPTH { fail bad("a variant nested deeper than $MAX_VARIANT_DEPTH") }
+    if cell.kind != Kind.Struct { fail bad("a shredded variant without a value and a typed value") }
+    if cell.is_null(env, i) { return .None }
+    let raw: Option<Variant> = .None
+    if t.field("value") is .Some(k) {
+        if t.kids[k].kind != Kind.Binary { fail bad("a variant value of type ${t.kids[k].kind}") }
+        if !cell.kids[k].is_null(env, i) { raw = .Some(Variant.read(meta, cell.kids[k].text(env, i))?) }
+    }
+    let .Some(k) = t.field("typed_value") else { return move raw }
+    if cell.kids[k].is_null(env, i) { return move raw }
+    let s = t.kids[k].storage()
+    match s.kind {
+        .Struct => {
+            let out: Vec<VariantField> = []
+            for j in 0..s.kids.len() {
+                let v = unshred(cell.kids[k].kids[j], s.kids[j].storage(), env, meta, i, depth + 1)?
+                if move v is .Some(x) { out.push(VariantField { name: std.bytes.of_str(s.names[j]), value: move x }) }
+            }
+            merge_fields(mut out, move raw)?
+            .Some(.Object { v: move out })
+        },
+        .List => {
+            let at = cell.kids[k].spans[cell.kids[k].at + i]
+            let out: Vec<Variant> = []
+            for j in 0..span_len(at) {
+                out.push(unshred(cell.kids[k].kids[0], s.kids[0].storage(), env, meta, span_start(at) + j, depth + 1)? ?? Variant.Null)
+            }
+            .Some(.List { v: move out })
+        },
+        _ => .Some(typed_variant(cell.kids[k], t.kids[k], env, i)?),
+    }
+}
+
+/// Adds the fields of the object `raw` that `out` does not have.
+priv fn merge_fields(mut out: Vec<VariantField>, move raw: Option<Variant>) fails { Error } {
+    let .Some(r) = move raw else { return }
+    match move r {
+        .Null => {},
+        .Object { v: rest } => {
+            let n = out.len()
+            for f in move rest {
+                let new = true
+                for j in 0..n { if out[j].name == f.name { new = false } }
+                if new { out.push(move f) }
+            }
+        },
+        _ => fail bad("a shredded object whose value is not an object"),
+    }
+}
+
+/// `vortex.variant`: the core storage, and the shredded values without the cells of Parquet.
+priv fn dec_variant(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
+    want_kind(t, Kind.Variant)?
+    let m = Msg.read(n.meta)?
+    n.shape(0, if m.has_blob(1) { 2 } else { 1 })?
+    let core = kid(c, n, 0, t, rows, lo, cnt, mut pool)?
+    if !m.has_blob(1) { return core }
+    let st = DType.read_proto(m.blob(1), 0)?
+    let some = kid(c, n, 1, st, rows, lo, cnt, mut pool)?
+    let to = VariantRows {}
+    for i in 0..cnt {
+        if core.is_null(c.env, i) { to.add(Variant.Null) } else { to.add(merged(some, st, c.env, i, .Some(core.variant(c.env, i)?), 0)?) }
+    }
+    pool.give(move some)
+    let Arr { kids, .. } = to.done()?
+    core.kids = move kids
+    core
+}
+
+/// Row `i` of the shredded values `a`, over the value `raw` of the same place in the core storage.
+priv fn merged(a: Arr, t: DType, env: Env, i: u64, move raw: Option<Variant>, depth: u64) -> Variant fails { Error } {
+    if depth > MAX_VARIANT_DEPTH { fail bad("a variant nested deeper than $MAX_VARIANT_DEPTH") }
+    if a.is_null(env, i) { return move raw ?? Variant.Null }
+    let s = t.storage()
+    match s.kind {
+        .Variant => a.variant(env, i)?,
+        .Struct => {
+            let rest: Vec<VariantField> = []
+            if move raw is .Some(r) { if move r is .Object(v) { rest = move v } }
+            let out: Vec<VariantField> = []
+            for j in 0..s.kids.len() {
+                // A field that is null is not in the object.
+                if a.kids[j].is_null(env, i) { continue }
+                let name = std.bytes.of_str(s.names[j])
+                let mine: Option<Variant> = .None
+                for f in rest { if f.name == name { mine = .Some(f.value.clone()) } }
+                out.push(VariantField { name: name.clone(), value: merged(a.kids[j], s.kids[j], env, i, move mine, depth + 1)? })
+            }
+            merge_fields(mut out, .Some(.Object { v: move rest }))?
+            .Object { v: move out }
+        },
+        .List => {
+            let at = a.spans[a.at + i]
+            let out: Vec<Variant> = []
+            for j in 0..span_len(at) { out.push(merged(a.kids[0], s.kids[0], env, span_start(at) + j, .None, depth + 1)?) }
+            .List { v: move out }
+        },
+        _ => typed_variant(a, t, env, i)?,
+    }
+}
+
+/// The value of row `i` of a column that is not nested, and that is not null there.
+@overflow(wrap)
+priv fn typed_variant(a: Arr, t: DType, env: Env, i: u64) -> Variant fails { Error } {
+    let s = t.storage()
+    if t.kind == Kind.Extension && t.id == "vortex.uuid" && s.kind == Kind.FixedSizeList && a.size == 16 && a.kids[0].width == 1 {
+        return .Uuid { v: a.kids[0].data.of(env)[i * 16..(i + 1) * 16].to_vec() }
+    }
+    match a.kind {
+        .Bool => .Bool { v: bit(a.data.of(env), a.off + i) },
+        .Utf8 => .Text { v: a.text(env, i).to_vec() },
+        .Binary => .Bytes { v: a.text(env, i).to_vec() },
+        .Decimal => {
+            if s.scale < 0 || s.scale > 38 || a.width > 16 { fail unsupported("a variant decimal of scale ${s.scale} and ${a.width} bytes") }
+            .Decimal { v: sign_extended(a.data.of(env)[i * a.width..(i + 1) * a.width]), scale: s.scale.to_u64() }
+        },
+        .Prim => {
+            if s.ptype.float() { return .Float { v: float_at(a.data.of(env), i, a.width) } }
+            let v = number_at(a, env, i, s.ptype.signed())
+            if !s.ptype.signed() && v >> 63 != 0 { fail unsupported("a variant integer of more than 63 bits") }
+            let x = v.to_i64()
+            if t.kind != Kind.Extension { return .Int { v: x } }
+            let unit: u64 = if t.meta.len() > 0 { t.meta[0].to_u64() } else { 99 }
+            match t.id {
+                "vortex.date" if unit == 4 => .Date { v: x },
+                "vortex.time" if unit > 0 && unit < 4 => .Time { v: micros(x, unit)? },
+                "vortex.timestamp" if unit == 0 => .Timestamp { v: x, nanos: true, utc: t.meta.len() > 3 },
+                "vortex.timestamp" if unit < 4 => .Timestamp { v: micros(x, unit)?, nanos: false, utc: t.meta.len() > 3 },
+                _ => fail unsupported("${t.id} in a variant, with unit $unit"),
+            }
+        },
+        _ => fail unsupported("a ${a.kind} in a variant"),
+    }
+}
+
+/// Microseconds, from a unit that is not shorter.
+priv fn micros(x: i64, unit: u64) -> i64 fails { Error } {
+    let f: i64 = match unit { 1 => 1, 2 => 1000, _ => 1_000_000 }
+    if x > 9_000_000_000_000_000_000 / f || x < -9_000_000_000_000_000_000 / f { fail unsupported("a time in a variant that is too far") }
+    x * f
+}
+
+/// `n` times the variant of a constant: a type, then a value of this type.
+priv fn constant_variant(b: [u8], n: u64, mut pool: Pool) -> Arr fails { Error } {
+    let m = Msg.read(b)?
+    if !m.has_blob(1) { fail bad("a constant variant without a type") }
+    let t = DType.read_proto(m.blob(1), 0)?
+    let s: Scalar = if m.has_blob(2) { Scalar.read(m.blob(2), 0)? } else { .Null }
+    let none = Env { file: b"", dicts: [] }
+    let v = Variant.Null
+    if !(s is .Null) {
+        let a = scalar_arr(s, t.storage(), 1, mut pool)?
+        v = merged(a, t, none, 0, .None, 0)?
+    }
+    let idx: Vec<u64> = Vec.filled(n, 0)
+    take(Variant.column([move v], [])?, none, idx, mut pool)?
+}
+
+/// Appends the form of a value that is hashed: see tools/reference.
+@overflow(wrap)
+priv fn canon_variant(v: Variant, mut out: Vec<u8>) {
+    match v {
+        .Null => out.push(0),
+        .Bool { v: on } => out.push_bytes([1, if on { 1 } else { 0 }]),
+        .Int { v: x } => {
+            out.push(2)
+            put_uint(mut out, x.to_u64(), 8)
+        },
+        .Float { v: x } => {
+            out.push(3)
+            put_uint(mut out, x.to_bits(), 8)
+        },
+        .Decimal { v: x, scale } => {
+            out.push_bytes([4, scale.to_u8()])
+            out.push_bytes(x)
+        },
+        .Text { v: x } => {
+            out.push(5)
+            canon_len(x.len(), mut out)
+            out.push_bytes(x)
+        },
+        .Bytes { v: x } => {
+            out.push(6)
+            canon_len(x.len(), mut out)
+            out.push_bytes(x)
+        },
+        .Uuid { v: x } => {
+            out.push(10)
+            out.push_bytes(x)
+        },
+        .Date { v: x } => {
+            out.push(7)
+            put_uint(mut out, x.to_u64(), 8)
+        },
+        .Time { v: x } => {
+            out.push(8)
+            put_uint(mut out, x.to_u64(), 8)
+        },
+        .Timestamp { v: x, nanos, utc } => {
+            out.push_bytes([9, if nanos { 0 } else { 1 }, if utc { 1 } else { 0 }])
+            put_uint(mut out, x.to_u64(), 8)
+        },
+        .List { v: items } => {
+            out.push(11)
+            canon_len(items.len(), mut out)
+            for x in items { canon_variant(x, mut out) }
+        },
+        .Object { v: fields } => {
+            out.push(12)
+            canon_len(fields.len(), mut out)
+            let mine: Vec<Vec<u8>> = []
+            for f in fields { mine.push(f.name.clone()) }
+            for i in name_order(mine) {
+                canon_len(mine[i].len(), mut out)
+                out.push_bytes(mine[i])
+                canon_variant(fields[i].value, mut out)
+            }
+        },
+    }
+}

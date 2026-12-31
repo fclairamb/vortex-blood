@@ -6,7 +6,10 @@ namespace vortex
 priv const BOUND: u64 = 64
 
 /// The smallest and the largest value of each block, and the number of nulls and of NaNs.
-pub struct Zones { n: u64 = 0, min: Col = Col {}, max: Col = Col {}, unknown: Vec<u8> = [], rows_null: Vec<u64> = [], nans: Vec<u64> = [], some: bool = false }
+pub struct Zones { n: u64 = 0, min: Col = Col {}, max: Col = Col {}, unknown: Vec<u8> = [], rows_null: Vec<u64> = [], nans: Vec<u64> = [], some: bool = false,
+    /// The bounds of all the uuids. Only the statistics of the file have them.
+    low: Vec<u8> = [], high: Vec<u8> = [],
+}
 
 /// The type of the values that have an order, or nothing: only their nulls are counted.
 priv fn stat_type(t: DType) -> Option<DType> {
@@ -36,12 +39,27 @@ priv fn put_value(mut c: Col, b: Option<[u8]>, text: bool) {
     if text { c.spans.push(span(at, c.data.len() - at)) }
 }
 
+priv fn is_uuid(t: DType) -> bool {
+    let s = t.storage()
+    t.kind == Kind.Extension && t.id == "vortex.uuid" && s.kind == Kind.FixedSizeList && s.size == 16 && s.kids[0].kind == Kind.Prim && s.kids[0].ptype == PType.U8 && !s.kids[0].nullable
+}
+
+pub fn Zones.add_uuids(mut z: Zones, c: Col, lo: u64, hi: u64) {
+    for i in lo..hi {
+        if c.is_null(i) { continue }
+        let v = c.kids[0].data[i * 16..(i + 1) * 16]
+        if z.low.len() == 0 || order(v, z.low) < 0 { z.low = v.to_vec() }
+        if z.high.len() == 0 || order(v, z.high) > 0 { z.high = v.to_vec() }
+    }
+}
+
 /// Adds a block: the rows from `lo` to the end of `col`.
 pub fn Zones.add(mut z: Zones, t: DType, col: Col, lo: u64) {
     z.n += 1
     let c = if t.kind == Kind.Extension { col.kids[0] } else { col }
     if t.kind == Kind.Extension && c.kids.len() > 0 {
         z.rows_null.push(if c.nulls.len() > 0 { count_ones(c.nulls[lo..col.n]) } else { 0 })
+        if is_uuid(t) { z.add_uuids(c, lo, col.n) }
         return
     }
     let hi = col.n
@@ -52,16 +70,9 @@ pub fn Zones.add(mut z: Zones, t: DType, col: Col, lo: u64) {
     let nans: u64 = 0
     let ends: Option<(u64, u64)> = .None
     if nulls < hi - lo {
-        if text {
-            ends = text_ends(c, lo, hi)
-        } else if s.kind == Kind.Prim || (s.kind == Kind.Decimal && c.w <= 8) {
-            let p = if s.kind == Kind.Prim { s.ptype } else { match c.w { 1 => PType.I8, 2 => PType.I16, 4 => PType.I32, _ => PType.I64 } }
-            let r = prim_ends(p, c, lo, hi)
-            ends = r.0
-            nans = r.1
-        } else {
-            ends = wide_ends(c, std.num.max(c.w, 1), s.kind == Kind.Decimal, lo, hi)
-        }
+        let r = ends_of(s, c, lo, hi)
+        ends = r.0
+        nans = r.1
     }
     if s.kind == Kind.Prim && s.ptype.float() { z.nans.push(nans) }
     match ends {
@@ -98,6 +109,16 @@ pub fn Zones.add(mut z: Zones, t: DType, col: Col, lo: u64) {
             }
         },
     }
+}
+
+/// The rows of the smallest and the largest value of `lo..hi`, and how many NaNs there are.
+priv fn ends_of(s: DType, c: Col, lo: u64, hi: u64) -> (Option<(u64, u64)>, u64) {
+    if s.kind == Kind.Utf8 || s.kind == Kind.Binary { return (text_ends(c, lo, hi), 0) }
+    if s.kind == Kind.Prim || (s.kind == Kind.Decimal && c.w <= 8) {
+        let p = if s.kind == Kind.Prim { s.ptype } else { match c.w { 1 => PType.I8, 2 => PType.I16, 4 => PType.I32, _ => PType.I64 } }
+        return prim_ends(p, c, lo, hi)
+    }
+    (wide_ends(c, std.num.max(c.w, 1), s.kind == Kind.Decimal, lo, hi), 0)
 }
 
 priv fn text_of(c: view Col, i: u64) -> [u8] from { c } { c.data[span_start(c.spans[i])..span_start(c.spans[i]) + span_len(c.spans[i])] }
@@ -262,7 +283,7 @@ priv fn wide_less(d: [u8], w: u64, signed: bool, i: u64, j: u64) -> bool {
 
 /// The table of the statistics: its type and its columns, and the message that says what they are.
 pub fn Zones.table(move z: Zones, t: DType) -> (DType, Col, Vec<u8>) {
-    let Zones { n, min, max, unknown, rows_null, nans, some } = move z
+    let Zones { n, min, max, unknown, rows_null, nans, some, .. } = move z
     let dt = DType { kind: Kind.Struct }
     let c = Col { n }
     let meta: Vec<u8> = [1]

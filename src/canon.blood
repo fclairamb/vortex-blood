@@ -35,6 +35,16 @@ priv fn canon_row(a: Arr, env: Env, t: DType, i: u64, mut out: Vec<u8>) {
             out.push_bytes(v.data.of(env)[i * 16..(i + 1) * 16])
         },
         .FixedSizeList => { for k in 0..a.size { canon_row(a.kids[0], env, s.kids[0], i * a.size + k, mut out) } },
+        .Union => {
+            let tag = a.data.of(env)[i]
+            out.push(tag)
+            if s.child_of(tag) is .Some(k) { canon_row(a.kids[k], env, s.kids[k], i, mut out) }
+        },
+        .Variant => {
+            // A damaged value has a form of its own: only sound files are compared.
+            let r = try a.variant(env, i)
+            if move r is .Ok(v) { canon_variant(v, mut out) } else { out.push(255) }
+        },
         .Struct => { for k in 0..a.kids.len() { canon_row(a.kids[k], env, s.kids[k], i, mut out) } },
         _ => {},
     }
@@ -43,6 +53,18 @@ priv fn canon_row(a: Arr, env: Env, t: DType, i: u64, mut out: Vec<u8>) {
 priv fn canon_len(n: u64, mut out: Vec<u8>) { for k in 0..4 { out.push(((n >> (8 * k)) & 255).to_u8()) } }
 
 pub struct ColumnHash { name: str, nulls: u64, sha256: str }
+
+priv fn hex_of(v: [u8]) -> str {
+    let hex = ""
+    let digits = "0123456789abcdef"
+    for b in v {
+        let h = (b >> 4).to_u64()
+        let l = (b & 15).to_u64()
+        hex.push(digits[h..h + 1])
+        hex.push(digits[l..l + 1])
+    }
+    hex
+}
 
 /// Hashes a column, and the fields inside it under dotted names. `above` has the parents of the
 /// column: a field of a null struct is null.
@@ -62,15 +84,7 @@ priv fn hash_into(a: Arr, env: Env, t: DType, name: str, above: [bool], mut out:
     }
     let sum: [u8; 32] = [0; 32]
     std.crypto.sha256_into(bytes, mut sum)
-    let hex = ""
-    let digits = "0123456789abcdef"
-    for b in sum {
-        let h = (b >> 4).to_u64()
-        let l = (b & 15).to_u64()
-        hex.push(digits[h..h + 1])
-        hex.push(digits[l..l + 1])
-    }
-    out.push(ColumnHash { name: name.clone(), nulls, sha256: move hex })
+    out.push(ColumnHash { name: name.clone(), nulls, sha256: hex_of(sum) })
     if a.kind == Kind.Struct {
         let s = t.storage()
         for k in 0..a.kids.len() { hash_into(a.kids[k], env, s.kids[k], "$name.${s.names[k]}", gone, mut out) }

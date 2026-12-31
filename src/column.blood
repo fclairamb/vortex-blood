@@ -28,6 +28,10 @@ pub struct Field {
     index: Index = Index {},
     texts: TextIndex = TextIndex {},
     zones: Zones,
+    /// The statistics of the fields inside a struct, and what the footer says of the whole column.
+    inner: Vec<Zones> = [],
+    stats: Vec<FileStat> = [],
+    stat: FileStat = FileStat {},
     zone_meta: Vec<u8> = [],
     zone_seg: u64 = 0,
     zone_rows: u64 = 0,
@@ -38,7 +42,11 @@ pub struct Field {
     failed: Option<Error> = .None,
 }
 
-pub fn Field.new(t: DType, level: Level) -> Field { Field { t: t.clone(), level, open: Col.new(t), zones: Zones.new(t) } }
+pub fn Field.new(t: DType, level: Level) -> Field {
+    let f = Field { t: t.clone(), level, open: Col.new(t), zones: Zones.new(t) }
+    inner_zones(t, mut f.inner)
+    f
+}
 
 /// Adds rows `lo..lo + n` of column `i`, or ends the column when `n` is 0. An error is kept.
 pub fn Field.step(mut f: Field, cols: [Arr], i: u64, env: Env, lo: u64, n: u64) {
@@ -62,7 +70,10 @@ pub fn Field.add(mut f: Field, a: Arr, env: Env, lo: u64, n: u64) fails { Error 
 /// Ends a block, whose rows are the last ones of `open`.
 pub fn Field.block(mut f: Field) fails { Error } {
     let n = f.open.n
-    f.zones.add(f.t, f.open, (n - 1) / BLOCK_ROWS * BLOCK_ROWS)
+    let lo = (n - 1) / BLOCK_ROWS * BLOCK_ROWS
+    f.zones.add(f.t, f.open, lo)
+    let at: u64 = 0
+    add_inner(f.t, f.open, lo, mut f.inner, mut at)
     if f.mode == Mode.Unknown { f.mode = if f.few() { Mode.Dict } else { Mode.Plain } }
     if f.mode == Mode.Dict { f.code() } else if f.open.size() >= CHUNK_BYTES { f.cut() }
 }
@@ -71,6 +82,13 @@ pub fn Field.block(mut f: Field) fails { Error } {
 pub fn Field.finish(mut f: Field) fails { Error } {
     if f.open.n % BLOCK_ROWS != 0 { f.block()? }
     if f.mode == Mode.Dict { f.end_run() } else if f.open.n > 0 { f.cut() }
+    let k: u64 = 0
+    if f.t.kind == Kind.Struct && !f.t.nullable {
+        whole_stats(f.t, f.inner, mut k, mut f.stats)
+    } else {
+        whole_stats(f.t, [f.zones.clone()], mut k, mut f.stats)
+    }
+    f.stat = f.zones.whole(f.t)
     if f.rows == 0 { return }
     let z = std.mem.replace(mut f.zones, Zones {})
     f.zone_rows = z.n

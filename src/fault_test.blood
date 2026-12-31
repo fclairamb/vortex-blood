@@ -28,6 +28,10 @@ priv fn read_damaged(b: [u8], q: Query, column: u64) needs { std.tasks.Tasks } f
     let t = f.schema.kids[i].storage()
     let value: Value = if t.kind == Kind.Utf8 { .Text { v: "m" } } else { .Int { v: 40 } }
     w.filters.push(Filter { column: f.schema.names[i].clone(), op: if column % 2 == 0 { Op.Lt } else { Op.Eq }, value: move value })
+    let x = Expr.Compare { filter: w.filters[0].clone() }
+    let e = Query { threads: q.threads, start: q.start, expr: .Some(.Or { any: [.Not { any: [move x] }, .IsNull { column: f.schema.names[i].clone() }] }) }
+    let _ = try f.scan(e, mut s)
+    for c in f.stats()? { s.sum += bound_text(c.max, c.t, true)?.len() }
     f.scan(w, mut s)?
 }
 

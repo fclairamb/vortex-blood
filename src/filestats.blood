@@ -1,0 +1,324 @@
+/// Statistics of the whole file: the smallest and the largest value of each column, and how many
+/// nulls and NaNs it has. The fields of a struct have their own ones.
+namespace vortex
+
+/// What a file says of one of its columns. A bound of a text or a binary can be cut: `min` is then
+/// below all the values, and `max` above. What the file does not say is `.None`.
+pub struct ColumnStats {
+    /// The fields of a struct have the name of their parents before theirs, with a dot.
+    name: str,
+    t: DType,
+    nulls: Option<u64> = .None,
+    nans: Option<u64> = .None,
+    min: Option<Scalar> = .None,
+    max: Option<Scalar> = .None,
+}
+
+/// Whether some values of the type are variants: the reference keeps no statistics of these.
+priv fn has_variant(t: DType) -> bool {
+    if t.kind == Kind.Variant { return true }
+    for k in t.kids { if has_variant(k) { return true } }
+    false
+}
+
+/// The columns that have statistics, in the order of the file: the fields of a struct come before
+/// it, and a struct that has no null is not there.
+priv fn stat_columns(t: DType, name: str, mut out: Vec<ColumnStats>) {
+    if t.kind == Kind.Struct {
+        for i in 0..t.kids.len() { stat_columns(t.kids[i], if name == "" { t.names[i].clone() } else { "$name.${t.names[i]}" }, mut out) }
+        if !t.nullable { return }
+    } else if has_variant(t) {
+        return
+    }
+    out.push(ColumnStats { name: name.clone(), t: t.clone() })
+}
+
+/// The statistics of the columns of the file. Files that have none give an empty list, and older
+/// ones say nothing of the fields of a struct.
+pub fn File.stats(f: File) -> Vec<ColumnStats> fails { Error } {
+    if f.stats_at.len == 0 { return [] }
+    let s = f.stats_at
+    if s.at < 4 || s.at > f.bytes.len() || s.len > f.bytes.len() - s.at { fail bad("the statistics are outside the file body") }
+    let t = Table.root(f.bytes[s.at..s.at + s.len])?
+    let out: Vec<ColumnStats> = []
+    if !t.has(3) {
+        let list = t.vector(0, 4)?
+        if list.n != f.schema.kids.len() { fail bad("statistics of ${list.n} columns, the file has ${f.schema.kids.len()}") }
+        for i in 0..list.n {
+            let x = list.table(i)?
+            let c = ColumnStats { name: f.schema.names[i].clone(), t: f.schema.kids[i].clone() }
+            c.min = stat_value(x.bytes(0)?)?
+            c.max = stat_value(x.bytes(2)?)?
+            if x.has(8) { c.nulls = .Some(x.u64(8)?) }
+            if x.has(10) { c.nans = .Some(x.u64(10)?) }
+            out.push(move c)
+        }
+        return out
+    }
+    stat_columns(f.schema, "", mut out)
+    let specs = t.vector(1, 4)?
+    let sets = t.vector(2, 4)?
+    let entries = t.vector(3, 2)?
+    let states = t.bytes(4)?
+    if entries.n != out.len() { fail bad("statistics of ${entries.n} columns, want ${out.len()}") }
+    let ids: Vec<str> = []
+    for i in 0..specs.n {
+        let x = specs.table(i)?
+        ids.push(x.text(0)?)
+    }
+    let at: u64 = 0
+    for i in 0..entries.n {
+        let x = sets.table(entries.u16(i))?
+        let set = x.vector(0, 2)?
+        for k in 0..set.n {
+            let id = set.u16(k)
+            if id >= ids.len() { fail bad("statistic $id, there are ${ids.len()}") }
+            let n = pb_varint(states, mut at)?
+            if n > states.len() - at { fail bad("the statistics are cut") }
+            let b = states[at..at + n]
+            at += n
+            match ids[id] {
+                "vortex.min" | "vortex.bounded_min" => { out[i].min = stat_value(b)? },
+                "vortex.max" => { out[i].max = stat_value(b)? },
+                "vortex.bounded_max" => { out[i].max = bounded_value(b)? },
+                "vortex.null_count" => { out[i].nulls = stat_count(b)? },
+                "vortex.nan_count" => { out[i].nans = stat_count(b)? },
+                // A newer writer can say more.
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn stat_value(b: [u8]) -> Option<Scalar> fails { Error } {
+    if b.len() == 0 { return .None }
+    let s = Scalar.read(b, 0)?
+    if s is .Null { .None } else { .Some(move s) }
+}
+
+/// The upper bound of texts is with a flag that says when it is not known.
+priv fn bounded_value(b: [u8]) -> Option<Scalar> fails { Error } {
+    match Scalar.read(b, 0)? {
+        .List { v } => {
+            if v.len() != 2 { fail bad("an upper bound of ${v.len()} values, want 2") }
+            if v[1] is .Bool(true) || v[0] is .Null { return .None }
+            .Some(v[0].clone())
+        },
+        .Null => .None,
+        _ => fail bad("an upper bound that is not a list"),
+    }
+}
+
+priv fn stat_count(b: [u8]) -> Option<u64> fails { Error } {
+    match Scalar.read(b, 0)? {
+        .Uint { v } => .Some(v),
+        .Null => .None,
+        _ => fail bad("a count that is not a number"),
+    }
+}
+
+/// The statistics of a column to write. The bounds are values as they are stored, and are empty
+/// when there is none.
+pub struct FileStat {
+    known: bool = false,
+    text: bool = false,
+    min: Vec<u8> = [],
+    max: Vec<u8> = [],
+    /// Whether no upper bound could be made for some texts.
+    unknown: bool = false,
+    nulls: u64 = 0,
+    nans: Option<u64> = .None,
+}
+
+/// The statistics of a column, from the ones of its blocks.
+pub fn Zones.whole(z: Zones, t: DType) -> FileStat {
+    let out = FileStat { known: true }
+    for n in z.rows_null { out.nulls += n }
+    if z.low.len() > 0 {
+        out.min = stored_uuid(z.low)
+        out.max = stored_uuid(z.high)
+    }
+    let s = match stat_type(t) { .Some(s) => s, .None => { return out } }
+    if s.kind == Kind.Prim && s.ptype.float() {
+        let sum: u64 = 0
+        for n in z.nans { sum += n }
+        out.nans = .Some(sum)
+    }
+    out.text = s.kind == Kind.Utf8 || s.kind == Kind.Binary
+    out.unknown = count_ones(z.unknown) > 0
+    if z.n == 0 { return out }
+    let (lows, _a) = ends_of(s, z.min, 0, z.n)
+    let (highs, _b) = ends_of(s, z.max, 0, z.n)
+    let low = match lows { .Some(e) => e.0, .None => { return out } }
+    // The reference does not open a file with a time that is not in a day.
+    if t.kind == Kind.Extension && t.id == "vortex.time" && !in_a_day(t, s.ptype, z.min, low) { return out }
+    if highs is .Some(e) {
+        if t.kind == Kind.Extension && t.id == "vortex.time" && !in_a_day(t, s.ptype, z.max, e.1) { return out }
+        if !out.unknown { out.max = stored(s, z.max, e.1) }
+    }
+    out.min = stored(s, z.min, low)
+    out
+}
+
+@overflow(wrap)
+priv fn in_a_day(t: DType, p: PType, c: Col, i: u64) -> bool {
+    let v = extend(c.data[i * c.w..(i + 1) * c.w], p)[0].to_i64()
+    let unit: u64 = if t.meta.len() > 0 { t.meta[0].to_u64() } else { 9 }
+    let ticks: i64 = match unit { 0 => 1_000_000_000, 1 => 1_000_000, 2 => 1000, 3 => 1, _ => 0 }
+    v >= 0 && v < 86400 * ticks
+}
+
+/// A uuid is stored as the list of its bytes.
+priv fn stored_uuid(v: [u8]) -> Vec<u8> {
+    let items: Vec<u8> = []
+    for b in v { put_bytes(mut items, 1, scalar_of(PType.U8, b.to_u64())) }
+    let out: Vec<u8> = []
+    put_bytes(mut out, 9, items)
+    out
+}
+
+/// Value `i` of a column, as it is stored in a file.
+priv fn stored(s: DType, c: Col, i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match s.kind {
+        .Prim => { return scalar_of(s.ptype, extend(c.data[i * c.w..(i + 1) * c.w], s.ptype)[0]) },
+        .Bool => put_field(mut out, 2, c.data[i].to_u64()),
+        .Decimal => put_bytes(mut out, 8, c.data[i * c.w..(i + 1) * c.w]),
+        .Utf8 => put_bytes(mut out, 7, text_of(c, i)),
+        _ => put_bytes(mut out, 8, text_of(c, i)),
+    }
+    out
+}
+
+/// The statistics of the fields inside a struct that has no null, one for each field that is not
+/// such a struct itself.
+pub fn inner_zones(t: DType, mut out: Vec<Zones>) {
+    if t.kind != Kind.Struct || t.nullable { return }
+    for k in t.kids {
+        if k.kind == Kind.Struct && !k.nullable { inner_zones(k, mut out) } else { out.push(Zones.new(k)) }
+    }
+}
+
+/// Adds a block to them: the rows of `c` from `lo`.
+pub fn add_inner(t: DType, c: Col, lo: u64, mut zs: Vec<Zones>, mut at: u64) {
+    if t.kind != Kind.Struct || t.nullable { return }
+    for i in 0..t.kids.len() {
+        if t.kids[i].kind == Kind.Struct && !t.kids[i].nullable {
+            add_inner(t.kids[i], c.kids[i], lo, mut zs, mut at)
+        } else {
+            zs[at].add(t.kids[i], c.kids[i], lo)
+            at += 1
+        }
+    }
+}
+
+/// Adds the statistics of a column of type `t` in the order of `stat_columns`. `zs` has its own
+/// ones, or the ones of its fields. Nothing is said of the fields of a struct that can be null.
+pub fn whole_stats(t: DType, zs: [Zones], mut at: u64, mut out: Vec<FileStat>) {
+    if t.kind == Kind.Struct && !t.nullable {
+        for k in t.kids { whole_stats(k, zs, mut at, mut out) }
+        return
+    }
+    if at < zs.len() && (t.kind == Kind.Struct || !has_variant(t)) {
+        let names: Vec<ColumnStats> = []
+        stat_columns(t, "", mut names)
+        for _i in 1..names.len() { out.push(FileStat {}) }
+        out.push(zs[at].whole(t))
+    } else {
+        let names: Vec<ColumnStats> = []
+        stat_columns(t, "", mut names)
+        for _i in 0..names.len() { out.push(FileStat {}) }
+    }
+    at += 1
+}
+
+/// The aggregates of the statistics, each one once, and the lists of them that columns have.
+struct Aggregates { specs: Vec<str> = [], sets: Vec<Vec<u64>> = [], entries: Vec<u64> = [], states: Vec<u8> = [] }
+
+fn Aggregates.state(mut a: Aggregates, id: str, b: [u8], mut set: Vec<u64>) {
+    let k: u64 = 0
+    while k < a.specs.len() && a.specs[k] != id { k += 1 }
+    if k == a.specs.len() { a.specs.push(id.clone()) }
+    set.push(k)
+    put_varint(mut a.states, b.len())
+    a.states.push_bytes(b)
+}
+
+fn Aggregates.add(mut a: Aggregates, s: FileStat) {
+    let set: Vec<u64> = []
+    if s.known {
+        if s.text && s.min.len() > 0 {
+            // A list of the bound, and of whether it is not known.
+            let items: Vec<u8> = []
+            put_bytes(mut items, 1, if s.unknown { scalar_null() } else { s.max.clone() })
+            put_bytes(mut items, 1, [0x10, if s.unknown { 1 } else { 0 }])
+            let list: Vec<u8> = []
+            put_bytes(mut list, 9, items)
+            a.state("vortex.bounded_max", list, mut set)
+            a.state("vortex.bounded_min", s.min, mut set)
+        } else if s.min.len() > 0 {
+            a.state("vortex.max", s.max, mut set)
+            a.state("vortex.min", s.min, mut set)
+        }
+        a.state("vortex.null_count", scalar_of(PType.U64, s.nulls), mut set)
+        if s.nans is .Some(n) { a.state("vortex.nan_count", scalar_of(PType.U64, n), mut set) }
+    }
+    let k: u64 = 0
+    while k < a.sets.len() && a.sets[k] != set { k += 1 }
+    if k == a.sets.len() { a.sets.push(move set) }
+    a.entries.push(k)
+}
+
+/// The message with the statistics: `fields` has one for each column of the file, for the readers
+/// that only know these, and `all` also has the fields of the structs.
+priv fn stats_message(fields: [FileStat], all: [FileStat]) -> Vec<u8> {
+    let f = Fb {}
+    let old: Vec<u64> = []
+    for s in fields {
+        let lo = if s.min.len() > 0 { f.vector(s.min, s.min.len(), 1) } else { 0 }
+        let hi = if s.max.len() > 0 { f.vector(s.max, s.max.len(), 1) } else { 0 }
+        let exact: u64 = if s.text { 0 } else { 1 }
+        f.table()
+        // The counts have no default: a zero is written.
+        f.add(8, s.nulls)
+        f.slot(8)
+        if s.nans is .Some(n) {
+            f.add(8, n)
+            f.slot(10)
+        }
+        f.field(0, lo)
+        f.field(2, hi)
+        if lo != 0 { f.num(1, 1, exact) }
+        if hi != 0 { f.num(3, 1, exact) }
+        old.push(f.close())
+    }
+    let a = Aggregates {}
+    for s in all { a.add(s) }
+    let specs: Vec<u64> = []
+    for id in a.specs {
+        let name = f.text(id)
+        let options: Vec<u8> = match id {
+            "vortex.max" | "vortex.min" => [8, 1],
+            "vortex.bounded_max" | "vortex.bounded_min" => [BOUND.to_u8(), 0, 0, 0, 0, 0, 0, 0],
+            _ => [],
+        }
+        let o = if options.len() > 0 { f.vector(options, options.len(), 1) } else { 0 }
+        f.table()
+        f.field(0, name)
+        f.field(1, o)
+        specs.push(f.close())
+    }
+    let sets: Vec<u64> = []
+    for s in a.sets {
+        let v = f.vector(narrowed(s, 2), s.len(), 2)
+        f.table()
+        f.field(0, v)
+        sets.push(f.close())
+    }
+    let refs = [f.refs(old), f.refs(specs), f.refs(sets), f.vector(narrowed(a.entries, 2), a.entries.len(), 2), f.vector(a.states, a.states.len(), 1)]
+    f.table()
+    for i in 0..5 { f.field(i, refs[i]) }
+    let root = f.close()
+    f.finish(root)
+}

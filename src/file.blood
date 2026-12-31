@@ -24,6 +24,8 @@ pub struct File {
     layout_ids: Vec<str>,
     layout_encs: Vec<LayoutEnc>,
     layout: [u8],
+    /// Where the statistics of the file are. They are read when they are asked.
+    stats_at: Segment,
 }
 
 /// A segment of the postscript, which must be before it.
@@ -52,9 +54,14 @@ pub fn File.open(b: [u8]) -> File from { b } fails { Error } {
     let budget = types.len() / 4
     let schema = DType.read(Table.root(types)?, 0, mut budget)?
     if schema.kind != Kind.Struct { fail bad("the root type is ${schema.kind}, want a struct") }
+    let stats_at = Segment { at: 0, len: 0 }
+    if ps.has(2) {
+        let s = ps.table(2)?
+        stats_at = Segment { at: s.u64(0)?, len: s.u32(1)? }
+    }
     let f = File {
         bytes: b, rows: 0, schema: move schema, segments: [], ids: names_of(footer, 0)?, encs: [],
-        layout_ids: names_of(footer, 1)?, layout_encs: [], layout,
+        layout_ids: names_of(footer, 1)?, layout_encs: [], layout, stats_at,
     }
     for id in f.ids { f.encs.push(Enc.of(id)) }
     for id in f.layout_ids {
