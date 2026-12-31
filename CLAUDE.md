@@ -39,9 +39,17 @@ make random
 
 ## Blood
 
-`package.blood` pins the version, and CI installs that one. Blood changes a lot before 1.0. Read
-`blood guide` and `blood guide std` before writing code, and `blood guide upgrading` when Renovate
-moves the version.
+`package.blood` pins the version, and CI installs that one. On a machine without Blood:
+
+```bash
+curl -fsSL https://blood-lang.org/install.sh | sh
+```
+
+`make` finds it in `~/.blood/bin` and downloads the pinned version when it is missing. For `blood`
+alone, use `export PATH=$HOME/.blood/bin:$PATH BLOOD_TOOLCHAIN_AUTO=1`.
+
+Blood changes a lot before 1.0. Read `blood guide` and `blood guide std` before writing code, and
+`blood guide upgrading` when Renovate moves the version.
 
 ## Benchmarks
 
