@@ -8,6 +8,7 @@ on:
     branches: [main]
 
 permissions:
+  actions: write
   contents: write
   issues: write
   pull-requests: write
@@ -16,9 +17,16 @@ jobs:
   release-please:
     runs-on: ubuntu-26.04
     steps:
-      # CI_PAT is a token of the owner, limited to this repository (contents and pull requests, read
-      # and write). A pull request opened with GITHUB_TOKEN starts no workflow, so Build would not
-      # run on the release pull request. Without the secret, GITHUB_TOKEN still opens it.
       - uses: googleapis/release-please-action@v5.0.4
+        id: release
         with:
-          token: ${{ secrets.CI_PAT || secrets.GITHUB_TOKEN }}
+          token: ${{ github.token }}
+
+      # A pull request made with the token of the workflow starts no Build, and main requires
+      # build-status. A dispatch is the exception: it runs Build on the head of the release branch.
+      - name: Build the release pull request
+        if: steps.release.outputs.pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
+        run: gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
