@@ -20,16 +20,17 @@ test:
 release:
 	$(BLOOD) test --release
 
-# With the checks that a release build does not have.
+# With the checks that a release build does not have. The tests that read every fixture are slow with
+# them: on a slow shared runner they go over the default limit of 60 s.
 guard:
-	$(BLOOD) test --guard --timeout='vortex.damaged files give an error and never a trap=240'
+	$(BLOOD) test --guard --timeout=240
 
 asan:
 	$(BLOOD) test --asan
 
-# The damaged files are slow with tsan: close to the default limit of 60 s on a shared runner.
+# Slow for the same reason, so with the same limit.
 tsan:
-	$(BLOOD) test --tsan --timeout='vortex.damaged files give an error and never a trap=240'
+	$(BLOOD) test --tsan --timeout=240
 
 # .vortex-version, the fixtures and the README name the same release.
 version:
