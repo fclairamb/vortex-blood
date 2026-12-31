@@ -597,15 +597,13 @@ priv fn constant_variant(b: [u8], n: u64, mut pool: Pool) -> Arr fails { Error }
     let t = DType.read_proto(m.blob(1), 0)?
     let s: Scalar = if m.has_blob(2) { Scalar.read(m.blob(2), 0)? } else { .Null }
     let none = Env { file: b"", dicts: [] }
-    let one = VariantRows {}
-    if s is .Null {
-        one.add(Variant.Null)
-    } else {
+    let v = Variant.Null
+    if !(s is .Null) {
         let a = scalar_arr(s, t.storage(), 1, mut pool)?
-        one.add(merged(a, t, none, 0, .None, 0)?)
+        v = merged(a, t, none, 0, .None, 0)?
     }
     let idx: Vec<u64> = Vec.filled(n, 0)
-    take(one.done()?, none, idx, mut pool)?
+    take(Variant.column([move v], [])?, none, idx, mut pool)?
 }
 
 /// Appends the form of a value that is hashed: see tools/reference.
