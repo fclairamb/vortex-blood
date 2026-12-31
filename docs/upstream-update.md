@@ -30,6 +30,10 @@ On the branch of the pull request:
    make oracle
    ```
 
+   This also runs `tools/reference`, the Rust program for the unions, the variants and the statistics.
+   Set the version of its `vortex` crates to the new release first, and the one of its `arrow` and
+   `parquet` crates to what they use. crates.io can have the release a bit after PyPI.
+
    Then remove the folder of the previous release, and set the number of files in
    `src/reader_test.blood`. `make compat` still reads the older releases.
 2. **Read what changed** between the two tags of <https://github.com/vortex-data/vortex>:

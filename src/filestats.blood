@@ -143,6 +143,7 @@ pub fn Zones.whole(z: Zones, t: DType) -> FileStat {
     }
     out.text = s.kind == Kind.Utf8 || s.kind == Kind.Binary
     out.unknown = count_ones(z.unknown) > 0
+    if z.n == 0 { return out }
     let (lows, _a) = ends_of(s, z.min, 0, z.n)
     let (highs, _b) = ends_of(s, z.max, 0, z.n)
     let low = match lows { .Some(e) => e.0, .None => { return out } }

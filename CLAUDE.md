@@ -6,7 +6,8 @@ Reader and writer for the Vortex columnar file format, in Blood. It follows
 ## Hard rules
 
 - **The Rust implementation is the judge.** Expected values come from the reference reader
-  (`tools/oracle/oracle.py`), never from our own code. Never edit an expected value by hand.
+  (`tools/oracle/oracle.py`, and `tools/reference` for what the Python package cannot read: unions,
+  variants, statistics of the file), never from our own code. Never edit an expected value by hand.
 - **`blood test` is offline.** No network, no Python, no Rust.
 - **No dependency.** Only the standard library of Blood.
 - **Damaged files give an error, never a crash.**
@@ -24,7 +25,7 @@ git checkout main && git pull --ff-only origin main
 make check
 ```
 
-A change of the reader or the writer also needs these two. They need `uv` and network:
+A change of the reader or the writer also needs these two. They need `uv`, `cargo` and network:
 
 ```bash
 make interop

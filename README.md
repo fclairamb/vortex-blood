@@ -117,27 +117,48 @@ bench/run.sh ../vortex-go
 blood build --release -o build/vortex
 build/vortex schema FILE
 build/vortex hash FILE
+build/vortex stats FILE
 build/vortex write FROM TO --level default
 ```
 
 As a library: `with_file` maps a file, `File.scan` gives its batches to a `Sink`. A `Query` has
-the columns, the range of rows, the filters and the number of threads. `Writer.new` starts a file,
+the columns, the range of rows, the filters, a condition and the number of threads. `Writer.new` starts a file,
 `Writer.write` adds rows, `Writer.finish` ends it, and `Writer.take` gives the bytes that are ready.
+
+A row has to pass every filter, which compares a column with a value. For anything else there is
+`expr`, a condition made of `Compare`, `In`, `IsNull`, `Columns` (two columns), `And`, `Or` and `Not`.
+A comparison with a null is unknown, like in SQL, and only the rows where the condition is true are
+kept. A field inside a struct is `parent.field`:
+
+```
+Query { expr: .Some(.Or { any: [
+    .Compare { filter: Filter { column: "price", op: Op.Gt, value: .Int { v: 100 } } },
+    .Not { any: [.IsNull { column: "address.city" }] },
+] }) }
+```
+
+`File.stats` gives the nulls, the NaNs, the smallest and the largest value of each column, without
+reading the columns. `Arr.variant` gives a row of a variant column, and `Variant.column` makes a
+column to write.
 
 There are three levels: `none`, `default`, and `compact`, which also uses zstd and pco.
 
 ## What works
 
-- 33 array encodings, 6 layouts, nested types, zstd and pco.
-- Scans on several threads, with filters that skip zones with the statistics of the file.
+- 36 array encodings, 6 layouts, nested types, unions, variants, zstd and pco.
+- Scans on several threads. Filters and conditions skip the zones that their statistics rule out.
 - Writing on several threads. The encodings are chosen on a sample, with the rules of the Rust
-  reference. Each block of 8,192 rows has its statistics.
+  reference. Each block of 8,192 rows has its statistics, and so has the whole file.
 
-What does not:
+What to know:
 
-- Statistics for the whole file. Only the blocks have some.
-- Variant and union types, to read or to write. They give an `Unsupported` error.
-- Filters on something else than a comparison of a column with a value.
+- Rust 0.99.0 only opens a file with a union when its session allows `vortex.union`: this type is in
+  no edition yet. For a variant, it needs the crate `vortex-parquet-variant`.
+- Variants are written as whole values, never with some fields as columns ("shredded"). They are read
+  both ways.
+- A file has no statistics for its variants, like the ones of Rust, nor for the fields of a struct that
+  can be null.
+- A condition skips zones for `Compare`, `In`, `And` and `Or`, on columns that are not in a struct.
 
 ## Tests
 
@@ -145,14 +166,16 @@ What does not:
 blood test
 ```
 
-- The 50 reference files in `testdata/` (49 are from vortex-go) have the hashes that the Rust
+- The 54 reference files in `testdata/` (49 are from vortex-go) have the hashes that the Rust
   reference computed, for each column.
-- Scans are compared with a plain read, for several ranges, all operators, 1 and 4 threads.
-- The 50 files are written again at the three levels, and read back with the same hashes.
-- Damaged copies of the 50 files give an error or wrong values, never a crash.
+- Scans are compared with a plain read, for several ranges, all operators, 1 and 4 threads. Conditions
+  are compared with a slow evaluation, row by row.
+- The statistics of the file are compared with the ones that Rust wrote.
+- The 54 files are written again at the three levels, and read back with the same hashes.
+- Damaged copies of the 54 files give an error or wrong values, never a crash.
 
 CI also runs them with the address, thread and overflow checks. Then Rust reads the files that Blood
-writes, from the 50 files and from files of random columns. Each night, Blood reads the files of
+writes, from the 54 files and from files of random columns. Each night, Blood reads the files of
 every Vortex release since 0.64.0, and new random files.
 
 ```bash
