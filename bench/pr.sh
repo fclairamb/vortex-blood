@@ -11,6 +11,8 @@ rounds=${2:-5}
 cd "$(dirname "$0")/.."
 out=build/bench-pr
 mkdir -p $out
+# The two checkouts can pin two versions of Blood.
+export BLOOD_TOOLCHAIN_AUTO=1
 : > $out/main.txt
 : > $out/pr.txt
 blood build --release -o build/vortex >&2

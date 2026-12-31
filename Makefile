@@ -1,3 +1,9 @@
+# Works in any shell: blood is found where its installer puts it, and it downloads the version that
+# package.blood pins when it is missing.
+BLOOD := $(or $(wildcard $(HOME)/.blood/bin/blood),blood)
+export PATH := $(HOME)/.blood/bin:$(PATH)
+export BLOOD_TOOLCHAIN_AUTO := 1
+
 .PHONY: check lint test release guard asan tsan version build fixtures oracle compat interop random bench
 
 # Every blocking gate. CI runs this, run it before every push.
@@ -5,24 +11,24 @@ check: version lint test release guard asan tsan
 
 # Fails on the warnings of blood lint, not on its advice.
 lint:
-	blood check
-	blood lint
+	$(BLOOD) check
+	$(BLOOD) lint
 
 test:
-	blood test
+	$(BLOOD) test
 
 release:
-	blood test --release
+	$(BLOOD) test --release
 
 # With the checks that a release build does not have.
 guard:
-	blood test --guard
+	$(BLOOD) test --guard
 
 asan:
-	blood test --asan
+	$(BLOOD) test --asan
 
 tsan:
-	blood test --tsan
+	$(BLOOD) test --tsan
 
 # .vortex-version, the fixtures and the README name the same release.
 version:
@@ -32,7 +38,7 @@ version:
 	echo "version: ok"
 
 build:
-	blood build --release -o build/vortex
+	$(BLOOD) build --release -o build/vortex
 
 # The reference reader. It needs uv and network, like every target below.
 ORACLE = uv run --quiet --with vortex-data==$$(cat .vortex-version) --with pyarrow python
