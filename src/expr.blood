@@ -56,14 +56,14 @@ priv fn find_path(t: DType, name: str) -> Option<Vec<u64>> {
 }
 
 /// The units of a column. The ones that are already planned are used again, with their dictionary.
-priv fn Work.units_of(mut w: Work, f: File, col: u64, lo: u64, hi: u64) -> Units fails { Error } {
+pub fn Work.units_of(mut w: Work, f: File, col: u64, lo: u64, hi: u64) -> Units fails { Error } {
     for s in w.seen { if s.0 == col { return s.1 } }
     let u = w.plan.column(f, col, lo, hi)?
     w.seen.push((col, u))
     u
 }
 
-priv fn Work.place(mut w: Work, f: File, name: str, lo: u64, hi: u64) -> Place fails { Error } {
+pub fn Work.place(mut w: Work, f: File, name: str, lo: u64, hi: u64) -> Place fails { Error } {
     let .Some(path) = find_path(f.schema, name) else { fail Error.Usage { msg: "no column $name" } }
     let units = w.units_of(f, path[0], lo, hi)?
     let t = f.schema.kids[path[0]].clone()
@@ -71,13 +71,13 @@ priv fn Work.place(mut w: Work, f: File, name: str, lo: u64, hi: u64) -> Place f
     Place { col: path[0], path: path[1..path.len()].to_vec(), units, t: move t }
 }
 
-priv fn Work.conds(mut w: Work, f: File, list: [Expr], lo: u64, hi: u64) -> Vec<Cond> fails { Error } {
+pub fn Work.conds(mut w: Work, f: File, list: [Expr], lo: u64, hi: u64) -> Vec<Cond> fails { Error } {
     let out: Vec<Cond> = []
     for e in list { out.push(w.cond(f, e, lo, hi)?) }
     out
 }
 
-priv fn Work.cond(mut w: Work, f: File, e: Expr, lo: u64, hi: u64) -> Cond fails { Error } {
+pub fn Work.cond(mut w: Work, f: File, e: Expr, lo: u64, hi: u64) -> Cond fails { Error } {
     match e {
         .Compare { filter } => {
             let at = w.place(f, filter.column, lo, hi)?
@@ -195,7 +195,7 @@ priv fn both(a: [Gap], b: [Gap]) -> Vec<Gap> {
 }
 
 /// The rows of a piece, from the chunks of a column.
-priv fn Work.rows_of(w: Work, f: File, dicts: [Arr], at: Place, p: Piece, mut pool: Pool) -> Arr fails { Error } {
+pub fn Work.rows_of(w: Work, f: File, dicts: [Arr], at: Place, p: Piece, mut pool: Pool) -> Arr fails { Error } {
     let parts: Vec<Arr> = []
     for x in at.units.from..at.units.to {
         let u = w.plan.units[x]
@@ -216,7 +216,7 @@ priv fn follow(a: view Arr, env: Env, path: [u64], mut there: [u8]) -> view Arr 
 
 /// The value of a condition for each row of a piece: `NO`, `UNKNOWN` or `YES`.
 @overflow(wrap)
-priv fn Work.truth(w: Work, f: File, dicts: [Arr], c: Cond, p: Piece, mut pool: Pool) -> Vec<u8> fails { Error } {
+pub fn Work.truth(w: Work, f: File, dicts: [Arr], c: Cond, p: Piece, mut pool: Pool) -> Vec<u8> fails { Error } {
     let n = p.end - p.start
     let env = Env { file: f.bytes, dicts }
     let out = pool.take(n)
@@ -287,7 +287,7 @@ priv fn Work.truth(w: Work, f: File, dicts: [Arr], c: Cond, p: Piece, mut pool: 
     out
 }
 
-priv fn Work.any_of(w: Work, f: File, dicts: [Arr], v: [Cond], p: Piece, mut out: Vec<u8>, mut pool: Pool) fails { Error } {
+pub fn Work.any_of(w: Work, f: File, dicts: [Arr], v: [Cond], p: Piece, mut out: Vec<u8>, mut pool: Pool) fails { Error } {
     let n = p.end - p.start
     std.slice.fill(mut out[0..n], NO)
     for x in v {

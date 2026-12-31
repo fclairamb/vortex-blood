@@ -185,7 +185,8 @@ test "the statistics of the file are the ones that Rust wrote" {
             let g = File.open(out)?
             let got = g.stats()?
             for w in want {
-                if under_null(f.schema, w.name) { continue }
+                // Older files also have an entry for these, which has nothing to compare.
+                if under_null(f.schema, w.name) || (w.t.kind == Kind.Struct && !w.t.nullable) || (w.t.kind != Kind.Struct && has_variant(w.t)) { continue }
                 let same = false
                 for x in got {
                     if x.name != w.name { continue }

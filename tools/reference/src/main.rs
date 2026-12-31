@@ -33,6 +33,7 @@ use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::ByteBufferMut;
+use vortex::dtype::half::f16;
 use vortex::dtype::{DType, PType, UnionVariants};
 use vortex::editions::{Edition, EditionDeclaration, EditionId, EditionMember, EditionSessionExt};
 use vortex::error::{VortexResult, vortex_bail};
@@ -66,7 +67,7 @@ fn row(s: &Scalar, out: &mut Vec<u8>) -> VortexResult<()> {
                 match p {
                     PType::F32 => out.extend((v as f32).to_le_bytes()),
                     PType::F64 => out.extend(v.to_le_bytes()),
-                    _ => vortex_bail!("half floats are for oracle.py"),
+                    _ => out.extend(f16::from_f64(v).to_le_bytes()),
                 }
             }
             _ => {
