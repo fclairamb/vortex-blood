@@ -20,9 +20,10 @@ test:
 release:
 	$(BLOOD) test --release
 
-# With the checks that a release build does not have.
+# With the checks that a release build does not have. The tests that read every fixture are slow with
+# them: close to the default limit of 60 s on a shared runner.
 guard:
-	$(BLOOD) test --guard --timeout='vortex.damaged files give an error and never a trap=240'
+	$(BLOOD) test --guard --timeout=240
 
 asan:
 	$(BLOOD) test --asan
