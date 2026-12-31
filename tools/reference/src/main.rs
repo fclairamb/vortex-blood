@@ -96,6 +96,12 @@ fn row(s: &Scalar, out: &mut Vec<u8>) -> VortexResult<()> {
                 row(&x, out)?;
             }
         }
+        DType::Extension(e) if e.id().to_string() == "vortex.uuid" => {
+            // 16 bytes, without the validity of each.
+            for x in s.as_extension().to_storage_scalar().as_list().elements().unwrap_or_default() {
+                out.push(number(&x)? as u8);
+            }
+        }
         DType::Extension(_) => {
             out.pop();
             row(&s.as_extension().to_storage_scalar(), out)?;

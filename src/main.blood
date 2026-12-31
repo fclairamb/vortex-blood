@@ -68,7 +68,10 @@ priv fn bound_text(v: Option<Scalar>, t: DType, hex: bool) -> str fails { Error 
         .F64 { v } => "${std.f64.from_bits(v)}",
         .Text { v } => utf8(v)?,
         .Bytes { v } => hex_of(v),
-        _ => "?",
+        _ => {
+            let all = bound_text(v, t, true)?
+            "${all[2..all.len()]}"
+        },
     }
 }
 

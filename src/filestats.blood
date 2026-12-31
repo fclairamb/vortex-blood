@@ -135,6 +135,10 @@ pub struct FileStat {
 pub fn Zones.whole(z: Zones, t: DType) -> FileStat {
     let out = FileStat { known: true }
     for n in z.rows_null { out.nulls += n }
+    if z.low.len() > 0 {
+        out.min = stored_uuid(z.low)
+        out.max = stored_uuid(z.high)
+    }
     let s = match stat_type(t) { .Some(s) => s, .None => { return out } }
     if s.kind == Kind.Prim && s.ptype.float() {
         let sum: u64 = 0
@@ -163,6 +167,15 @@ priv fn in_a_day(t: DType, p: PType, c: Col, i: u64) -> bool {
     let unit: u64 = if t.meta.len() > 0 { t.meta[0].to_u64() } else { 9 }
     let ticks: i64 = match unit { 0 => 1_000_000_000, 1 => 1_000_000, 2 => 1000, 3 => 1, _ => 0 }
     v >= 0 && v < 86400 * ticks
+}
+
+/// A uuid is stored as the list of its bytes.
+priv fn stored_uuid(v: [u8]) -> Vec<u8> {
+    let items: Vec<u8> = []
+    for b in v { put_bytes(mut items, 1, scalar_of(PType.U8, b.to_u64())) }
+    let out: Vec<u8> = []
+    put_bytes(mut out, 9, items)
+    out
 }
 
 /// Value `i` of a column, as it is stored in a file.
@@ -207,7 +220,7 @@ pub fn whole_stats(t: DType, zs: [Zones], mut at: u64, mut out: Vec<FileStat>) {
         for k in t.kids { whole_stats(k, zs, mut at, mut out) }
         return
     }
-    if at < zs.len() && zs[at].n > 0 && (t.kind == Kind.Struct || !has_variant(t)) {
+    if at < zs.len() && (t.kind == Kind.Struct || !has_variant(t)) {
         let names: Vec<ColumnStats> = []
         stat_columns(t, "", mut names)
         for _i in 1..names.len() { out.push(FileStat {}) }
