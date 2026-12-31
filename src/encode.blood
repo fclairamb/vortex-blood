@@ -75,10 +75,12 @@ pub fn Col.add(mut c: Col, t: DType, a: Arr, env: Env, lo: u64, n: u64) fails { 
             for i in 0..t.kids.len() { c.kids[i].add(t.kids[i], a.kids[i], env, lo, n)? }
         },
         .Variant => {
+            let no_names: [u8] = NO_NAMES
+            let no_value: [u8] = [0u8]
             for i in 0..n {
                 let null = c.is_null(old + i)
-                c.kids[0].put_text(if null { NO_NAMES } else { a.kids[0].text(env, lo + i) })?
-                c.kids[1].put_text(if null { [0u8] } else { a.kids[1].text(env, lo + i) })?
+                c.kids[0].put_text(if null { no_names } else { a.kids[0].text(env, lo + i) })?
+                c.kids[1].put_text(if null { no_value } else { a.kids[1].text(env, lo + i) })?
             }
         },
         .Bool => {

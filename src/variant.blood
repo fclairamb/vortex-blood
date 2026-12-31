@@ -398,7 +398,7 @@ priv fn binary_type() -> DType { DType { kind: Kind.Binary } }
 priv fn dec_parquet_variant(c: Ctx, n: Node, t: DType, rows: u64, lo: u64, cnt: u64, mut pool: Pool) -> Arr fails { Error } {
     want_kind(t, Kind.Variant)?
     let m = Msg.read(n.meta)?
-    let first = 1 + (if m.num[1] != 0 { 1 } else { 0 }) + (if m.has_blob(2) { 1 } else { 0 })
+    let first: u64 = 1 + (if m.num[1] != 0 { 1 } else { 0 }) + (if m.has_blob(2) { 1 } else { 0 })
     if first == 1 { fail bad("a variant array without values") }
     if n.bufs.n != 0 || (n.kids.n != first && n.kids.n != first + 1) { fail bad("a variant array of ${n.kids.n} children, want $first") }
     let a = Arr { kind: Kind.Variant, len: cnt }
@@ -464,7 +464,7 @@ priv fn unshred(cell: Arr, t: DType, env: Env, meta: [u8], i: u64, depth: u64) -
             let out: Vec<VariantField> = []
             for j in 0..s.kids.len() {
                 let v = unshred(cell.kids[k].kids[j], s.kids[j].storage(), env, meta, i, depth + 1)?
-                if move v is .Some(x) { out.push(VariantField { name: std.bytes.of_str(s.names[j]).to_vec(), value: move x }) }
+                if move v is .Some(x) { out.push(VariantField { name: std.bytes.of_str(s.names[j]), value: move x }) }
             }
             merge_fields(mut out, move raw)?
             .Some(.Object { v: move out })
@@ -533,8 +533,8 @@ priv fn merged(a: Arr, t: DType, env: Env, i: u64, move raw: Option<Variant>, de
                 if a.kids[j].is_null(env, i) { continue }
                 let name = std.bytes.of_str(s.names[j])
                 let mine: Option<Variant> = .None
-                for f in rest { if f.name.view_of() == name { mine = .Some(f.value.clone()) } }
-                out.push(VariantField { name: name.to_vec(), value: merged(a.kids[j], s.kids[j], env, i, move mine, depth + 1)? })
+                for f in rest { if f.name == name { mine = .Some(f.value.clone()) } }
+                out.push(VariantField { name: name.clone(), value: merged(a.kids[j], s.kids[j], env, i, move mine, depth + 1)? })
             }
             merge_fields(mut out, .Some(.Object { v: move rest }))?
             .Object { v: move out }
