@@ -1,0 +1,341 @@
+/// Conditions on the rows: comparisons put together with and, or and not.
+namespace vortex
+
+/// A condition. Like in SQL, it can be true, false, or unknown when a value it needs is null, and
+/// a row is kept when it is true. The name of a field of a struct has the one of its parents
+/// before it, with a dot.
+pub enum Expr {
+    Compare { filter: Filter },
+    /// The column has one of these values.
+    In { column: str, values: Vec<Value> },
+    /// The column is null, or a struct it is in. Never unknown.
+    IsNull { column: str },
+    /// Two columns of the same type, or two integers.
+    Columns { left: str, op: Op, right: str },
+    /// All of them are true. An empty list is true.
+    And { all: Vec<Expr> },
+    /// One of them is true. An empty list is false.
+    Or { any: Vec<Expr> },
+    /// None of them is true. With one condition, the opposite of it.
+    Not { any: Vec<Expr> },
+}
+
+/// Where a condition reads its values: a column, and the fields inside it.
+pub struct Place { col: u64, path: Vec<u64>, units: Units, t: DType }
+
+/// A condition that is ready to be computed.
+pub enum Cond {
+    /// One of the filters accepts the value.
+    Wants { at: Place, preds: Vec<Pred> },
+    IsNull { at: Place },
+    Columns { left: Place, op: Op, right: Place },
+    And { v: Vec<Cond> },
+    Or { v: Vec<Cond> },
+    Not { v: Vec<Cond> },
+}
+
+/// The values of a condition, in an order where `and` is the least and `or` is the greatest.
+priv const NO: u8 = 0
+priv const UNKNOWN: u8 = 1
+priv const YES: u8 = 2
+
+/// The indexes of a field, by its name or by the names on its way.
+priv fn find_path(t: DType, name: str) -> Option<Vec<u64>> {
+    if t.kind != Kind.Struct { return .None }
+    if t.field(name) is .Some(i) { return .Some([i]) }
+    for k in 0..name.len() {
+        if name[k..name.len()].starts_with(".") {
+            let .Some(i) = t.field(name[0..k]) else { continue }
+            let .Some(rest) = find_path(t.kids[i], name[k + 1..name.len()]) else { continue }
+            let out: Vec<u64> = [i]
+            for x in rest { out.push(x) }
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+/// The units of a column. The ones that are already planned are used again, with their dictionary.
+priv fn Work.units_of(mut w: Work, f: File, col: u64, lo: u64, hi: u64) -> Units fails { Error } {
+    for s in w.seen { if s.0 == col { return s.1 } }
+    let u = w.plan.column(f, col, lo, hi)?
+    w.seen.push((col, u))
+    u
+}
+
+priv fn Work.place(mut w: Work, f: File, name: str, lo: u64, hi: u64) -> Place fails { Error } {
+    let .Some(path) = find_path(f.schema, name) else { fail Error.Usage { msg: "no column $name" } }
+    let units = w.units_of(f, path[0], lo, hi)?
+    let t = f.schema.kids[path[0]].clone()
+    for i in 1..path.len() { t = t.kids[path[i]].clone() }
+    Place { col: path[0], path: path[1..path.len()].to_vec(), units, t: move t }
+}
+
+priv fn Work.conds(mut w: Work, f: File, list: [Expr], lo: u64, hi: u64) -> Vec<Cond> fails { Error } {
+    let out: Vec<Cond> = []
+    for e in list { out.push(w.cond(f, e, lo, hi)?) }
+    out
+}
+
+priv fn Work.cond(mut w: Work, f: File, e: Expr, lo: u64, hi: u64) -> Cond fails { Error } {
+    match e {
+        .Compare { filter } => {
+            let at = w.place(f, filter.column, lo, hi)?
+            let p = Pred.on(at.col, at.t, filter)?
+            .Wants { at: move at, preds: [move p] }
+        },
+        .In { column, values } => {
+            let at = w.place(f, column, lo, hi)?
+            let preds: Vec<Pred> = []
+            for v in values { preds.push(Pred.on(at.col, at.t, Filter { column: column.clone(), op: Op.Eq, value: v.clone() })?) }
+            .Wants { at: move at, preds: move preds }
+        },
+        .IsNull { column } => .IsNull { at: w.place(f, column, lo, hi)? },
+        .Columns { left, op, right } => {
+            let a = w.place(f, left, lo, hi)?
+            let b = w.place(f, right, lo, hi)?
+            if !comparable(a.t, b.t) { fail Error.Usage { msg: "columns $left and $right cannot be compared" } }
+            .Columns { left: move a, op, right: move b }
+        },
+        .And { all } => .And { v: w.conds(f, all, lo, hi)? },
+        .Or { any } => .Or { v: w.conds(f, any, lo, hi)? },
+        .Not { any } => .Not { v: w.conds(f, any, lo, hi)? },
+    }
+}
+
+/// Whether the values of two columns have an order.
+priv fn comparable(a: DType, b: DType) -> bool {
+    if a.kind == Kind.Extension || b.kind == Kind.Extension {
+        if a.kind != b.kind || a.id != b.id || a.meta != b.meta { return false }
+        return stat_type(a) is .Some(_)
+    }
+    if a.kind != b.kind { return false }
+    match a.kind {
+        .Prim => a.ptype.float() == b.ptype.float(),
+        .Decimal => a.scale == b.scale,
+        .Bool | .Utf8 | .Binary => true,
+        _ => false,
+    }
+}
+
+/// The first rows of a column that a condition or a filter reads, to cut the work where its chunks
+/// end.
+priv fn first_units(c: Cond) -> Option<Units> {
+    match c {
+        .Wants { at, .. } => .Some(at.units),
+        .IsNull { at } => .Some(at.units),
+        .Columns { left, .. } => .Some(left.units),
+        .And { v } | .Or { v } | .Not { v } => {
+            for x in v { if first_units(x) is .Some(u) { return .Some(u) } }
+            .None
+        },
+    }
+}
+
+/// More values than this in a list, and the zones are not looked at.
+priv const MAX_LOOKS: u64 = 32
+
+/// The rows where the statistics say that the condition is not true, in order.
+priv fn cond_gaps(f: File, c: Cond, lo: u64, hi: u64, mut pool: Pool) -> Vec<Gap> {
+    match c {
+        .Wants { at, preds } => {
+            if at.path.len() > 0 || preds.len() > MAX_LOOKS || preds.len() == 0 { return [] }
+            let out = column_gaps(f, preds[0], lo, hi, mut pool)
+            for i in 1..preds.len() { if out.len() > 0 { out = both(out, column_gaps(f, preds[i], lo, hi, mut pool)) } }
+            out
+        },
+        .And { v } => {
+            let out: Vec<Gap> = []
+            for x in v { for g in cond_gaps(f, x, lo, hi, mut pool) { out.push(g) } }
+            out.sort_by_key { g => g.start }
+            joined(out)
+        },
+        .Or { v } => {
+            if v.len() == 0 { return [] }
+            let out = cond_gaps(f, v[0], lo, hi, mut pool)
+            for i in 1..v.len() { if out.len() > 0 { out = both(out, cond_gaps(f, v[i], lo, hi, mut pool)) } }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn column_gaps(f: File, p: Pred, lo: u64, hi: u64, mut pool: Pool) -> Vec<Gap> {
+    let out: Vec<Gap> = []
+    let _ = try {
+        let root = f.root()?
+        if root.enc == LayoutEnc.Struct { gaps(f, f.field(root, f.schema, p.col)?, f.schema.kids[p.col], p, 0, lo, hi, mut pool, mut out) }
+    }
+    out.sort_by_key { g => g.start }
+    joined(out)
+}
+
+/// Gaps that touch become one. They are in the order of their starts.
+priv fn joined(v: [Gap]) -> Vec<Gap> {
+    let out: Vec<Gap> = []
+    for g in v {
+        let k = out.len()
+        if k > 0 && g.start <= out[k - 1].end { out[k - 1].end = std.num.max(out[k - 1].end, g.end) } else { out.push(g) }
+    }
+    out
+}
+
+/// The rows that are in a gap of `a` and in one of `b`.
+priv fn both(a: [Gap], b: [Gap]) -> Vec<Gap> {
+    let out: Vec<Gap> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let start = std.num.max(a[i].start, b[j].start)
+        let end = std.num.min(a[i].end, b[j].end)
+        if start < end { out.push(Gap { start, end }) }
+        if a[i].end < b[j].end { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+/// The rows of a piece, from the chunks of a column.
+priv fn Work.rows_of(w: Work, f: File, dicts: [Arr], at: Place, p: Piece, mut pool: Pool) -> Arr fails { Error } {
+    let parts: Vec<Arr> = []
+    for x in at.units.from..at.units.to {
+        let u = w.plan.units[x]
+        let from = std.num.max(u.start, p.start)
+        let to = std.num.min(u.start + u.cnt, p.end)
+        if from < to { parts.push(read_unit(f, dicts, u, from - u.start, to - from, mut pool)?) }
+    }
+    let a = concat(move parts, empty_arr(f.schema.kids[at.col]), Env { file: f.bytes, dicts }, mut pool)?
+    if a.len != p.end - p.start { fail bad("a column of ${a.len} rows where ${p.end - p.start} are wanted") }
+    a
+}
+
+/// The field at the end of a path. Clears `there` for the rows where it is null, or a parent of it.
+priv fn follow(a: view Arr, env: Env, path: [u64], mut there: [u8]) -> view Arr from { a } {
+    for i in 0..a.len { if a.is_null(env, i) { there[i] = 0 } }
+    if path.len() == 0 { a } else { follow(a.kids[path[0]], env, path[1..path.len()], mut there) }
+}
+
+/// The value of a condition for each row of a piece: `NO`, `UNKNOWN` or `YES`.
+@overflow(wrap)
+priv fn Work.truth(w: Work, f: File, dicts: [Arr], c: Cond, p: Piece, mut pool: Pool) -> Vec<u8> fails { Error } {
+    let n = p.end - p.start
+    let env = Env { file: f.bytes, dicts }
+    let out = pool.take(n)
+    match c {
+        .Wants { at, preds } => {
+            let a = w.rows_of(f, dicts, at, p, mut pool)?
+            let there = pool.take(n)
+            std.slice.fill(mut there[0..n], 1)
+            std.slice.fill(mut out[0..n], NO)
+            let x = follow(a, env, at.path, mut there)
+            let mask = pool.take(n)
+            for q in preds {
+                std.slice.fill(mut mask[0..n], 1)
+                q.apply(x, env, mut mask[0..n])
+                for i in 0..n { out[i] = out[i] | (mask[i] << 1) }
+            }
+            for i in 0..n { if there[i] == 0 { out[i] = UNKNOWN } }
+            pool.give_bytes(move mask)
+            pool.give_bytes(move there)
+            pool.give(move a)
+        },
+        .IsNull { at } => {
+            let a = w.rows_of(f, dicts, at, p, mut pool)?
+            std.slice.fill(mut out[0..n], 1)
+            let _ = follow(a, env, at.path, mut out)
+            for i in 0..n { out[i] = if out[i] == 0 { YES } else { NO } }
+            pool.give(move a)
+        },
+        .Columns { left, op, right } => {
+            let a = w.rows_of(f, dicts, left, p, mut pool)?
+            let b = w.rows_of(f, dicts, right, p, mut pool)?
+            let there = pool.take(n)
+            std.slice.fill(mut there[0..n], 1)
+            let x = follow(a, env, left.path, mut there)
+            let y = follow(b, env, right.path, mut there)
+            for i in 0..n {
+                if there[i] == 0 {
+                    out[i] = UNKNOWN
+                    continue
+                }
+                let yes = match compare_rows(x, left.t.storage(), y, right.t.storage(), env, i) { .Some(k) => accepts(op, k), .None => op == Op.Ne }
+                out[i] = if yes { YES } else { NO }
+            }
+            pool.give_bytes(move there)
+            pool.give(move a)
+            pool.give(move b)
+        },
+        .And { v } => {
+            std.slice.fill(mut out[0..n], YES)
+            for x in v {
+                let t = w.truth(f, dicts, x, p, mut pool)?
+                let any = false
+                for i in 0..n {
+                    out[i] = std.num.min(out[i], t[i])
+                    any = any || out[i] != NO
+                }
+                pool.give_bytes(move t)
+                // The other columns do not have to be read.
+                if !any { break }
+            }
+        },
+        .Or { v } => w.any_of(f, dicts, v, p, mut out, mut pool)?,
+        .Not { v } => {
+            w.any_of(f, dicts, v, p, mut out, mut pool)?
+            for i in 0..n { out[i] = 2 - out[i] }
+        },
+    }
+    out
+}
+
+priv fn Work.any_of(w: Work, f: File, dicts: [Arr], v: [Cond], p: Piece, mut out: Vec<u8>, mut pool: Pool) fails { Error } {
+    let n = p.end - p.start
+    std.slice.fill(mut out[0..n], NO)
+    for x in v {
+        let t = w.truth(f, dicts, x, p, mut pool)?
+        for i in 0..n { out[i] = std.num.max(out[i], t[i]) }
+        pool.give_bytes(move t)
+    }
+}
+
+/// The order of the values that two columns have in a row, or nothing when one is a NaN.
+@overflow(wrap)
+priv fn compare_rows(a: Arr, s: DType, b: Arr, t: DType, env: Env, i: u64) -> Option<i64> {
+    match a.kind {
+        .Bool => {
+            let x: i64 = if bit(a.data.of(env), a.off + i) { 1 } else { 0 }
+            let y: i64 = if bit(b.data.of(env), b.off + i) { 1 } else { 0 }
+            .Some(x - y)
+        },
+        .Utf8 | .Binary => .Some(order(a.text(env, i), b.text(env, i))),
+        .Decimal => .Some(compare_wide(a.data.of(env)[i * a.width..(i + 1) * a.width], b.data.of(env)[i * b.width..(i + 1) * b.width])),
+        _ => {
+            if s.ptype.float() {
+                let x = float_at(a.data.of(env), i, a.width)
+                let y = float_at(b.data.of(env), i, b.width)
+                if x != x || y != y { return .None }
+                return .Some(if x < y { -1 } else if x > y { 1 } else { 0 })
+            }
+            let x = number_at(a, env, i, s.ptype.signed())
+            let y = number_at(b, env, i, t.ptype.signed())
+            let low = s.ptype.signed() && x.to_i64() < 0
+            let lower = t.ptype.signed() && y.to_i64() < 0
+            if low != lower { return .Some(if low { -1 } else { 1 }) }
+            .Some(if x < y { -1 } else if x > y { 1 } else { 0 })
+        },
+    }
+}
+
+/// The order of two little-endian integers, that can have different sizes.
+priv fn compare_wide(a: [u8], b: [u8]) -> i64 {
+    let x: u8 = if a[a.len() - 1] >= 128 { 255 } else { 0 }
+    let y: u8 = if b[b.len() - 1] >= 128 { 255 } else { 0 }
+    if x != y { return if x > y { -1 } else { 1 } }
+    let k = std.num.max(a.len(), b.len())
+    while k > 0 {
+        k -= 1
+        let u = if k < a.len() { a[k] } else { x }
+        let v = if k < b.len() { b[k] } else { y }
+        if u != v { return if u < v { -1 } else { 1 } }
+    }
+    0
+}

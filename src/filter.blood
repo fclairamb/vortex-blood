@@ -23,7 +23,12 @@ pub struct Pred { col: u64, want: Want, not: bool }
 
 pub fn Pred.of(f: File, w: Filter) -> Pred fails { Error } {
     let .Some(col) = f.schema.field(w.column) else { fail Error.Usage { msg: "no column ${w.column}" } }
-    let t = f.schema.kids[col].storage()
+    Pred.on(col, f.schema.kids[col], w)?
+}
+
+/// A filter for values of type `of`.
+pub fn Pred.on(col: u64, of: DType, w: Filter) -> Pred fails { Error } {
+    let t = of.storage()
     let not = w.op == Op.Ne
     let want: Want = match w.value {
         .Bool { v } => if t.kind == Kind.Bool && (w.op == Op.Eq || not) { .Flag { v } } else { .Never },

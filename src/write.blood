@@ -184,8 +184,15 @@ pub fn Writer.finish(mut w: Writer) needs { std.tasks.Tasks } fails { Error } {
         let root = f.close()
         f.finish(root)
     }
+    let all: Vec<FileStat> = []
+    let mine: Vec<FileStat> = []
+    for x in w.fields {
+        mine.push(x.stat.clone())
+        for s in x.stats { all.push(s.clone()) }
+    }
+    let stats = stats_message(mine, all)
     let f = Fb {}
-    let refs = [w.part(mut f, types), w.part(mut f, layout), 0, w.part(mut f, footer)]
+    let refs = [w.part(mut f, types), w.part(mut f, layout), w.part(mut f, stats), w.part(mut f, footer)]
     f.table()
     for i in 0..4 { f.field(i, refs[i]) }
     let root = f.close()

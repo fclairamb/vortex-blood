@@ -52,16 +52,9 @@ pub fn Zones.add(mut z: Zones, t: DType, col: Col, lo: u64) {
     let nans: u64 = 0
     let ends: Option<(u64, u64)> = .None
     if nulls < hi - lo {
-        if text {
-            ends = text_ends(c, lo, hi)
-        } else if s.kind == Kind.Prim || (s.kind == Kind.Decimal && c.w <= 8) {
-            let p = if s.kind == Kind.Prim { s.ptype } else { match c.w { 1 => PType.I8, 2 => PType.I16, 4 => PType.I32, _ => PType.I64 } }
-            let r = prim_ends(p, c, lo, hi)
-            ends = r.0
-            nans = r.1
-        } else {
-            ends = wide_ends(c, std.num.max(c.w, 1), s.kind == Kind.Decimal, lo, hi)
-        }
+        let r = ends_of(s, c, lo, hi)
+        ends = r.0
+        nans = r.1
     }
     if s.kind == Kind.Prim && s.ptype.float() { z.nans.push(nans) }
     match ends {
@@ -98,6 +91,16 @@ pub fn Zones.add(mut z: Zones, t: DType, col: Col, lo: u64) {
             }
         },
     }
+}
+
+/// The rows of the smallest and the largest value of `lo..hi`, and how many NaNs there are.
+priv fn ends_of(s: DType, c: Col, lo: u64, hi: u64) -> (Option<(u64, u64)>, u64) {
+    if s.kind == Kind.Utf8 || s.kind == Kind.Binary { return (text_ends(c, lo, hi), 0) }
+    if s.kind == Kind.Prim || (s.kind == Kind.Decimal && c.w <= 8) {
+        let p = if s.kind == Kind.Prim { s.ptype } else { match c.w { 1 => PType.I8, 2 => PType.I16, 4 => PType.I32, _ => PType.I64 } }
+        return prim_ends(p, c, lo, hi)
+    }
+    (wide_ends(c, std.num.max(c.w, 1), s.kind == Kind.Decimal, lo, hi), 0)
 }
 
 priv fn text_of(c: view Col, i: u64) -> [u8] from { c } { c.data[span_start(c.spans[i])..span_start(c.spans[i]) + span_len(c.spans[i])] }

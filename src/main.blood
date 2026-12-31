@@ -1,4 +1,4 @@
-/// The command line: `schema FILE`, `hash FILE`, `write FROM TO`, and `bench`, which runs the cases of
+/// The command line: `schema FILE`, `hash FILE`, `stats FILE`, `write FROM TO`, and `bench`, which runs the cases of
 /// `cases.json` and prints the same lines as the Rust harness of vortex-go.
 namespace vortex
 
@@ -29,6 +29,12 @@ priv fn command(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
             try { for h in f.hashes()? { say("${h.name} ${h.nulls} ${h.sha256}") } }
         }?
     }
+    if args.len() >= 2 && args[0] == "stats" {
+        let hex = args.contains("--hex")
+        return with_file(args[1]) { f =>
+            try { for s in f.stats()? { say("${s.name} ${count_text(s.nulls)} ${count_text(s.nans)} ${bound_text(s.min, s.t, hex)?} ${bound_text(s.max, s.t, hex)?}") } }
+        }?
+    }
     if args.len() >= 3 && args[0] == "write" {
         let o = Options { level: level_of(option(args, "--level", "default"))?, threads: number(option(args, "--threads", "0"))? }
         return with_file(args[1]) { f =>
@@ -39,7 +45,31 @@ priv fn command(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
         }?
     }
     if args.len() >= 1 && args[0] == "bench" { return bench(args[1..args.len()])? }
-    fail Error.Usage { msg: "usage: vortex schema FILE | hash FILE | write FROM TO [--level none|default|compact] [--threads N] | bench [--cases FILE] [--root DIR] [--runs N] [--threads N,N]" }
+    fail Error.Usage { msg: "usage: vortex schema FILE | hash FILE | stats FILE [--hex] | write FROM TO [--level none|default|compact] [--threads N] | bench [--cases FILE] [--root DIR] [--runs N] [--threads N,N]" }
+}
+
+priv fn count_text(n: Option<u64>) -> str { match n { .Some(v) => "$v", .None => "-" } }
+
+/// A bound of the statistics, `-` when there is none. In `hex`, it is the bytes that are hashed.
+priv fn bound_text(v: Option<Scalar>, t: DType, hex: bool) -> str fails { Error } {
+    let .Some(s) = v else { return "-" }
+    if hex {
+        let pool = Pool {}
+        let bytes: Vec<u8> = []
+        canon_row(scalar_arr(s, t.storage(), 1, mut pool)?, Env { file: b"", dicts: [] }, t, 0, mut bytes)
+        return hex_of(bytes)
+    }
+    match s {
+        .Bool { v } => "$v",
+        .Int { v } => "$v",
+        .Uint { v } => "$v",
+        .F16 { v } => "${std.f16.from_bits(v).to_f32()}",
+        .F32 { v } => "${std.f32.from_bits(v)}",
+        .F64 { v } => "${std.f64.from_bits(v)}",
+        .Text { v } => utf8(v)?,
+        .Bytes { v } => hex_of(v),
+        _ => "?",
+    }
 }
 
 /// Prints a line. There is nothing to do when nobody reads it.

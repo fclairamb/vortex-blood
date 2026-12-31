@@ -22,7 +22,7 @@ release:
 
 # With the checks that a release build does not have.
 guard:
-	$(BLOOD) test --guard
+	$(BLOOD) test --guard --timeout='vortex.damaged files give an error and never a trap=240'
 
 asan:
 	$(BLOOD) test --asan
