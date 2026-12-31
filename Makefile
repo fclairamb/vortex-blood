@@ -27,8 +27,9 @@ guard:
 asan:
 	$(BLOOD) test --asan
 
+# The damaged files are slow with tsan: close to the default limit of 60 s on a shared runner.
 tsan:
-	$(BLOOD) test --tsan
+	$(BLOOD) test --tsan --timeout='vortex.damaged files give an error and never a trap=240'
 
 # .vortex-version, the fixtures and the README name the same release.
 version:
