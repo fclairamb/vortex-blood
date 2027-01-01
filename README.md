@@ -121,9 +121,96 @@ build/vortex stats FILE
 build/vortex write FROM TO --level default
 ```
 
-As a library: `with_file` maps a file, `File.scan` gives its batches to a `Sink`. A `Query` has
-the columns, the range of rows, the filters, a condition and the number of threads. `Writer.new` starts a file,
-`Writer.write` adds rows, `Writer.finish` ends it, and `Writer.take` gives the bytes that are ready.
+As a library, a file is read and written by columns. The two examples below are in
+[`src/example_test.blood`](src/example_test.blood), which the tests run. They need
+`provide { std.sys.Host, std.tasks.PoolTasks }` around the call, like in
+[`src/main.blood`](src/main.blood).
+
+### Write a file
+
+`Writer.new` starts a file, `Writer.write` adds rows, one `Arr` per column, `Writer.finish` ends it,
+and `Writer.take` gives the bytes that are ready. Call `take` after each `write` to never hold the
+whole file in memory.
+
+```
+/// Writes four cities and their temperature, which is not known for Oslo.
+priv fn write_cities(path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let names = ["Paris", "Oslo", "Cairo", "Lima"]
+    let temps: [f64; 4] = [21.5, 0.0, 34.25, 19.0]
+
+    // Texts are bytes put end to end, and a span for each one: where it starts, and its length.
+    let text: Vec<u8> = []
+    let spans: Vec<u64> = []
+    for s in names {
+        let b = std.bytes.of_str(s)
+        spans.push(text.len() | (b.len() << 32))
+        text.push_bytes(b)
+    }
+    let size = text.len()
+    let city = Arr { kind: Kind.Utf8, len: 4, data: Data.owned(move text, size), spans: move spans }
+
+    // Numbers are little-endian. `valid` has a bit per row, from the lowest: 0 is a null.
+    let bytes = Vec.zeroed_u8(4 * 8)
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut bytes, i * 8, temps[i].to_bits()) }
+    let valid: Vec<u8> = [0x0d]
+    let temp = Arr { kind: Kind.Prim, len: 4, width: 8, data: Data.owned(move bytes, 32), nulls: true, valid: Data.owned(move valid, 1) }
+
+    let schema = DType { kind: Kind.Struct, names: ["city", "temp"], kids: [
+        DType { kind: Kind.Utf8 },
+        DType { kind: Kind.Prim, ptype: PType.F64, nullable: true },
+    ] }
+    let w = Writer.new(schema, Options { level: Level.Default })?
+    // Call `write` again for more rows.
+    w.write([move city, move temp], Env { file: b"", dicts: [] })?
+    w.finish()?
+    let out = w.take()
+    let _ = try { std.sys.Fs.write(path, out)? } catch { e => { fail Error.Io { msg: "$path: $e" } } }
+}
+```
+
+There are three levels: `none`, `default`, and `compact`, which also uses zstd and pco. How the values
+of each type are laid out in an `Arr` is above its definition, in [`src/array.blood`](src/array.blood).
+
+### Read a file
+
+`with_file` maps a file, and `File.scan` gives its batches to a `Sink`. A `Query` has the columns, the
+range of rows, the filters, a condition and the number of threads. All of them are optional:
+`Query {}` reads everything, with a thread per core.
+
+```
+/// Receives the rows of a scan. The arrays are only valid during the call, so it copies what it keeps.
+struct Warm { lines: Vec<str> = [] }
+
+impl Sink for Warm {
+    fn batch(mut s: Warm, b: Batch) {
+        // The columns of the query, in its order.
+        let temps = b.cols[1].data.of(b.env)
+        for i in 0..b.rows {
+            let name = try { std.text.from_utf8_slice(b.cols[0].text(b.env, i))? } catch { std.Malformed { .. } => "not UTF-8" }
+            let temp = std.f64.from_bits(std.bytes.load_u64_le(temps, i * 8))
+            s.lines.push("$name: $temp")
+        }
+    }
+}
+
+/// The cities above 20 degrees.
+priv fn warm_cities(path: str) -> Warm needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let out = Warm {}
+    with_file(path) { f =>
+        try {
+            let q = Query { columns: ["city", "temp"], filters: [Filter { column: "temp", op: Op.Gt, value: Value.Float { v: 20.0 } }] }
+            f.scan(q, mut out)?
+        }
+    }?
+    out
+}
+```
+
+With the file of the first example, `lines` is `Paris: 21.5` and `Cairo: 34.25`. Oslo is not there,
+because a null never passes a filter. Without the filter, `b.cols[1].is_null(b.env, i)` says whether
+a temperature is null.
+
+### Filters and conditions
 
 A row has to pass every filter, which compares a column with a value. For anything else there is
 `expr`, a condition made of `Compare`, `In`, `IsNull`, `Columns` (two columns), `And`, `Or` and `Not`.
@@ -137,11 +224,11 @@ Query { expr: .Some(.Or { any: [
 ] }) }
 ```
 
+### Statistics and variants
+
 `File.stats` gives the nulls, the NaNs, the smallest and the largest value of each column, without
 reading the columns. `Arr.variant` gives a row of a variant column, and `Variant.column` makes a
 column to write.
-
-There are three levels: `none`, `default`, and `compact`, which also uses zstd and pco.
 
 ## What works
 
