@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/fclairamb/vortex-blood/compare/v0.1.0...v0.2.0) (2027-01-01)
+
+
+### Features
+
+* unions, variants, file statistics and filter expressions ([#12](https://github.com/fclairamb/vortex-blood/issues/12)) ([db52bda](https://github.com/fclairamb/vortex-blood/commit/db52bda848aeefa84744b53f7ecf322ddd3fd627))
+
 ## 0.1.0 (2026-12-31)
 
 
