@@ -43,7 +43,7 @@ impl Sink for Warm {
         // The columns of the query, in its order.
         let temps = b.cols[1].data.of(b.env)
         for i in 0..b.rows {
-            let name = try { std.text.from_utf8_slice(b.cols[0].text(b.env, i))? } catch { _ => "not UTF-8" }
+            let name = try { std.text.from_utf8_slice(b.cols[0].text(b.env, i))? } catch { std.Malformed { .. } => "not UTF-8" }
             let temp = std.f64.from_bits(std.bytes.load_u64_le(temps, i * 8))
             s.lines.push("$name: $temp")
         }
