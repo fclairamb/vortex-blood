@@ -1,7 +1,7 @@
 /// A reader and a writer for the Vortex columnar file format.
 Package {
     name: "vortex"
-    version: "0.1.0" // x-release-please-version
+    version: "0.2.0" // x-release-please-version
     toolchain: "0.0.30"
     entry: "vortex.main"
 }
